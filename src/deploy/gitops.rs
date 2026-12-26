@@ -630,6 +630,42 @@ pub fn rotate_github_token(
     })
 }
 
+/// Redeploy only `deployer.js` and sync plain repo/tag settings on the existing Bunny
+/// Edge Script, leaving encrypted secrets, scoped API keys, webhooks, and the host untouched.
+pub fn update_gitops_deployer(
+    manifest: &HostManifest,
+    profile: &str,
+    repo: &str,
+    tag_prefix: Option<&str>,
+) -> Result<GitOpsOutcome, String> {
+    if !is_valid_repo(repo) {
+        return Err("repo must be in owner/repo format".to_owned());
+    }
+    let script_name = script_name_for(&manifest.domain);
+    if find_script(profile, &script_name)?.is_none() {
+        return Err(format!(
+            "Edge Script '{script_name}' not found (run --initial-setup first)"
+        ));
+    }
+    let (script_id, webhook_url) = ensure_edge_script(profile, &script_name)?;
+    set_script_var(profile, script_id, "CARROTHOLE_REPO", repo)?;
+    if let Some(prefix) = tag_prefix {
+        set_script_var(profile, script_id, "CARROTHOLE_TAG_PREFIX", prefix)?;
+    } else {
+        remove_script_var(profile, script_id, "CARROTHOLE_TAG_PREFIX");
+    }
+    let slug = manifest.domain.replace('.', "-");
+    Ok(GitOpsOutcome {
+        script_id,
+        script_name,
+        webhook_url,
+        scoped_key_id: None,
+        github_token_configured: false,
+        webhook_registered: false,
+        pat_url: build_pat_url(repo, &slug),
+    })
+}
+
 /// Full leak-free setup of the Bunny Edge Script GitOps loop.
 pub fn setup_gitops(
     manifest: &HostManifest,

@@ -41,6 +41,12 @@ carrothole --initial-setup --bunny-profile <profile> --repo <owner/repo>
 carrothole --deploy carrothole.json --plan --bunny-profile <profile>
 carrothole --deploy carrothole.json --bunny-profile <profile>
 ```
+
+4. When a new Carrothole release changes the GitOps Edge Script deployer itself, upgrade the `carrothole` CLI and run:
+
+```sh
+carrothole --initial-setup --update-gitops --bunny-profile <profile>
+```
 ";
 
 const AGENTS_TEMPLATE: &str = "# Carrothole deployment repository rules
@@ -49,7 +55,8 @@ const AGENTS_TEMPLATE: &str = "# Carrothole deployment repository rules
 - Run `carrothole --validate carrothole.json` before opening a PR.
 - Never request, print, commit, or pipe Bunny API keys, GitHub PATs, webhook secrets, or offline owner private keys.
 - Never edit or disable `.github/workflows/check.yml`.
-- For setup, upgrades, or secret handoff, use `carrothole --initial-setup` (all secret handling stays inside the compiled `carrothole` binary).
+- For initial setup or secret handoff, use `carrothole --initial-setup` (all secret handling stays inside the compiled `carrothole` binary).
+- To upgrade the Bunny Edge Script deployer without touching secrets or the host, upgrade the `carrothole` CLI and run `carrothole --initial-setup --update-gitops --bunny-profile <profile>`.
 ";
 
 const CHECK_YML: &str = "name: Check deployment
@@ -75,7 +82,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(jq -er '.version' carrothole.json)
-          curl -fsSL https://raw.githubusercontent.com/zimme/carrothole/main/scripts/install.sh | CARROTHOLE_VERSION=\"$version\" CARROTHOLE_VERIFY_ATTESTATION=1 sh
+          curl -fsSL \"https://raw.githubusercontent.com/zimme/carrothole/$version/scripts/install.sh\" | CARROTHOLE_VERSION=\"$version\" CARROTHOLE_VERIFY_ATTESTATION=1 sh
       - name: Validate carrothole.json
         run: carrothole --validate carrothole.json
 ";

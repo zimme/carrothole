@@ -71,6 +71,13 @@ carrothole --deploy carrothole.json --plan --bunny-profile <profile>
 carrothole --deploy carrothole.json --bunny-profile <profile>
 ```
 
+To upgrade the GitOps Edge Script deployer itself when a new Carrothole release updates
+it (without rotating secrets or touching the host container):
+
+```sh
+carrothole --initial-setup --update-gitops --bunny-profile <profile>
+```
+
 ## Automated update PRs
 
 `.github/workflows/check-updates.yml` runs weekly (or on demand) with zero Bunny

@@ -10,6 +10,8 @@ Read `.agents/skills/carrothole-setup/SKILL.md` before changing this repository.
 - Run `carrothole --initial-setup` or `carrothole --deploy --plan` using the user's
   explicitly authorized `--bunny-profile <name>`. Secret handling happens entirely
   inside the compiled `carrothole` binary and never enters shell stdout or transcripts.
+- To upgrade the Bunny Edge Script deployer itself (keeping secrets untouched), run
+  `carrothole --initial-setup --update-gitops --bunny-profile <name>`.
 
 ## Non-negotiable boundaries
 

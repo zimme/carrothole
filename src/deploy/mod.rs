@@ -43,6 +43,7 @@ Options:
   --skip-github-token       Configure Edge Script without GITHUB_READ_TOKEN yet
   --skip-webhook            Skip automatic GitHub webhook registration via gh
   --set-github-token        Only set or rotate GITHUB_READ_TOKEN on existing Edge Script
+  --update-gitops           Only update Edge Script code and repo/tag settings (keeps secrets)
   --no-browser              Use hidden terminal prompt instead of local browser handoff
   --force                   Overwrite existing carrothole.json when scaffolding
   --json                    Emit machine-readable JSON output
@@ -300,6 +301,7 @@ pub fn run_initial_setup(args: &[&str]) -> bool {
     let mut skip_github_token = false;
     let mut skip_webhook = false;
     let mut set_github_token = false;
+    let mut update_gitops = false;
     let mut no_browser = false;
     let mut force = false;
 
@@ -318,6 +320,7 @@ pub fn run_initial_setup(args: &[&str]) -> bool {
                 "--skip-github-token" => skip_github_token = true,
                 "--skip-webhook" => skip_webhook = true,
                 "--set-github-token" => set_github_token = true,
+                "--update-gitops" => update_gitops = true,
                 "--no-browser" => no_browser = true,
                 "--force" => force = true,
                 "--domain" => domain = Some(next_value(args, &mut i, "--domain")?.to_owned()),
@@ -391,6 +394,46 @@ pub fn run_initial_setup(args: &[&str]) -> bool {
                     println!(
                         "Updated GITHUB_READ_TOKEN on Edge Script {} ({}).",
                         outcome.script_name, outcome.script_id
+                    );
+                }
+                true
+            }
+            Err(err) => {
+                print_err(json_mode, &err);
+                false
+            }
+        };
+    }
+
+    if update_gitops {
+        let res = (|| {
+            let manifest = HostManifest::load(&config_path)?;
+            let prof = profile
+                .as_deref()
+                .ok_or_else(|| "--update-gitops requires --bunny-profile".to_owned())?;
+            let r = repo
+                .as_deref()
+                .or_else(|| manifest.gitops.as_ref().map(|g| g.repo.as_str()))
+                .ok_or_else(|| {
+                    "--update-gitops requires --repo or gitops.repo in carrothole.json".to_owned()
+                })?;
+            let effective_prefix = tag_prefix
+                .as_deref()
+                .or_else(|| manifest.effective_tag_prefix());
+            gitops::update_gitops_deployer(&manifest, prof, r, effective_prefix)
+        })();
+        return match res {
+            Ok(outcome) => {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({ "ok": true, "gitops": outcome }))
+                            .unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "Updated GitOps Edge Script {} ({}): {}",
+                        outcome.script_name, outcome.script_id, outcome.webhook_url
                     );
                 }
                 true

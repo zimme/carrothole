@@ -79,6 +79,10 @@ Edge Script converges the pinned resources. Set optional `gitops.tag_prefix` onl
 custom multi-environment prefixes. To run the same reconciler manually,
 use `carrothole --deploy carrothole.json --plan --bunny-profile <profile>` followed by
 `carrothole --deploy carrothole.json --plan-hash <sha256:...> --bunny-profile <profile>`.
+When a new Carrothole release changes the Edge Script deployer itself, upgrade the
+`carrothole` CLI and run
+`carrothole --initial-setup --update-gitops --bunny-profile <profile>` (keeps encrypted
+secrets, scoped keys, webhooks, and the running host untouched).
 
 After apply, report only app/container/endpoint/pull-zone IDs, region, image digest,
 hostnames, and health status. Keep keys and logs private.

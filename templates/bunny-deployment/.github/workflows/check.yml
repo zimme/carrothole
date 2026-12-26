@@ -27,7 +27,7 @@ jobs:
             cfg=carrothole.json
           fi
           version=$(jq -er '.version' "$cfg")
-          curl -fsSL https://raw.githubusercontent.com/zimme/carrothole/main/scripts/install.sh | CARROTHOLE_VERSION="$version" CARROTHOLE_VERIFY_ATTESTATION=1 sh
+          curl -fsSL "https://raw.githubusercontent.com/zimme/carrothole/$version/scripts/install.sh" | CARROTHOLE_VERSION="$version" CARROTHOLE_VERIFY_ATTESTATION=1 sh
           echo "CARROTHOLE_CONFIG=$cfg" >> "$GITHUB_ENV"
       - name: Validate manifest
         run: carrothole --validate "$CARROTHOLE_CONFIG"

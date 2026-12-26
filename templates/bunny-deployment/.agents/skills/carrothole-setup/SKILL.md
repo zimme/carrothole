@@ -70,6 +70,8 @@ while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
   `carrothole --deploy carrothole.json --plan-hash <sha256:...> --bunny-profile <profile> --json`
 - **Rotate private-repo GitHub read token:**
   `carrothole --initial-setup --set-github-token --bunny-profile <profile> --repo <owner/repo>`
+- **Upgrade GitOps Edge Script deployer only (keeps secrets and host untouched):**
+  `carrothole --initial-setup --update-gitops --bunny-profile <profile>`
 
 ## Security boundaries
 
