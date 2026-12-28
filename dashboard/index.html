@@ -3,28 +3,158 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Carrothole — Owner dashboard</title>
+    <meta name="color-scheme" content="light dark">
+    <title>Carrothole: Owner dashboard</title>
+    <script src="/dashboard/theme.js"></script>
     <link rel="stylesheet" href="/dashboard/style.css">
     <script src="/dashboard/app.js" type="module"></script>
   </head>
   <body>
-    <header><a href="/" class="brand">◉ Carrothole</a><span>OWNER CONSOLE</span><button type="button" id="sign-out" hidden>Sign out</button></header>
+    <header>
+      <a href="/" class="brand">◉ Carrothole</a>
+      <span>OWNER CONSOLE</span>
+      <div class="header-actions">
+        <button type="button" id="theme-toggle" aria-pressed="false" aria-label="Theme: System" title="Cycle color theme (System / Dark / Light)">Theme: System</button>
+        <button type="button" id="sign-out" hidden>Sign out</button>
+      </div>
+    </header>
     <main>
       <div id="notice" role="status" hidden></div>
-      <section hidden id="sign-in"
-        class="card welcome"><p>OWNER ACCESS</p><h1>Sign in to Carrothole</h1><p>Sign in with your passkey to review devices and manage your tunnels.</p><button type="button" id="sign-in-button" class="primary">Continue with passkey ↗</button><small>Your authenticator keeps your private key.</small><details id="registration"><summary>First time here? Register the first owner passkey</summary><div class="registration-body"><ol class="setup-steps"><li><strong>Create a one-time challenge</strong><p>This expires in 5 minutes and proves you control the offline owner key from setup.</p><div class="copy-row"><button id="challenge-button" type="button">Create registration challenge</button><span class="copy"><button type="button" id="copy-challenge" class="copy-button" command="--copy" commandfor="registration-challenge" disabled>Copy challenge</button><span class="tip" id="copy-challenge-tip" role="status"></span></span></div><label for="registration-challenge">Challenge JSON (paste into your terminal)</label><textarea id="registration-challenge" readonly rows="3" spellcheck="false" placeholder="Click Create registration challenge above"></textarea></li><li><strong>Sign the challenge in a private terminal</strong><p>Run this command on the machine where you ran setup, paste the challenge, check the host fingerprint, type <code>yes</code>, and copy the single-use signature it prints.</p><div class="cmd-snippet"><code id="owner-cmd">carrothole owner-passkey</code><span class="copy"><button type="button" id="copy-owner-cmd" class="copy-button" command="--copy" commandfor="owner-cmd">Copy command</button><span class="tip" id="copy-owner-cmd-tip" role="status"></span></span></div></li><li><strong>Paste the signature and create your passkey</strong><form id="registration-form"><label for="owner-signature">Single-use signature (masked)</label><p id="signature-status" class="field-hint" aria-live="polite">Paste the 7,143-character signature printed by your terminal (whitespace is trimmed automatically).</p><input id="owner-signature" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required pattern="[A-Za-z0-9_-]{7143}" minlength="7143" maxlength="7143" aria-describedby="signature-status" aria-invalid="false" placeholder="Paste 7,143-character signature"><button class="primary" type="submit" disabled>Register passkey</button></form></li></ol></div></details></section>
+      <section hidden id="sign-in" class="card welcome">
+        <p>OWNER ACCESS</p>
+        <h1>Sign in to Carrothole</h1>
+        <p>Sign in with your passkey to review devices and manage your tunnels.</p>
+        <button type="button" id="sign-in-button" class="primary">Continue with passkey ↗</button>
+        <small>Your authenticator keeps your private key.</small>
+        <details id="registration">
+          <summary>First time here? Register the first owner passkey</summary>
+          <div class="registration-body">
+            <ol class="setup-steps">
+              <li>
+                <strong>Create a one-time challenge</strong>
+                <p>This expires in 5 minutes and proves you control the offline owner key from setup.</p>
+                <div class="copy-row">
+                  <button id="challenge-button" type="button">Create registration challenge</button>
+                  <span class="copy">
+                    <button
+                      type="button"
+                      id="copy-challenge"
+                      class="copy-button"
+                      command="--copy"
+                      commandfor="registration-challenge"
+                      disabled
+                    >Copy challenge</button>
+                    <span class="tip" id="copy-challenge-tip" role="status"></span>
+                  </span>
+                </div>
+                <label for="registration-challenge">Challenge JSON (paste into your terminal)</label>
+                <textarea
+                  id="registration-challenge"
+                  readonly
+                  rows="3"
+                  spellcheck="false"
+                  placeholder="Click Create registration challenge above"
+                ></textarea>
+              </li>
+              <li>
+                <strong>Sign the challenge in a private terminal</strong>
+                <p>Run this command on the machine where you ran setup, paste the challenge, check the host fingerprint, type <code>yes</code>, and copy the single-use signature it prints.</p>
+                <div class="cmd-snippet">
+                  <code id="owner-cmd">carrothole owner-passkey</code>
+                  <span class="copy">
+                    <button
+                      type="button"
+                      id="copy-owner-cmd"
+                      class="copy-button"
+                      command="--copy"
+                      commandfor="owner-cmd"
+                    >Copy command</button>
+                    <span class="tip" id="copy-owner-cmd-tip" role="status"></span>
+                  </span>
+                </div>
+              </li>
+              <li>
+                <strong>Paste the signature and create your passkey</strong>
+                <form id="registration-form">
+                  <label for="first-passkey-label">Passkey label (optional)</label>
+                  <input
+                    id="first-passkey-label"
+                    type="text"
+                    maxlength="64"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="e.g. Work Laptop or YubiKey"
+                  >
+                  <label for="owner-signature">Single-use signature (masked)</label>
+                  <p id="signature-status" class="field-hint" aria-live="polite">
+                    Paste the 7,143-character signature printed by your terminal (whitespace is trimmed automatically).
+                  </p>
+                  <input
+                    id="owner-signature"
+                    type="password"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    required
+                    pattern="[A-Za-z0-9_-]{7143}"
+                    minlength="7143"
+                    maxlength="7143"
+                    aria-describedby="signature-status"
+                    aria-invalid="false"
+                    placeholder="Paste 7,143-character signature"
+                  >
+                  <button class="primary" type="submit" disabled>Register passkey</button>
+                </form>
+              </li>
+            </ol>
+          </div>
+        </details>
+      </section>
       <section id="workspace" hidden>
         <div class="overview-heading">
           <h1>Overview</h1>
-          <button type="button" id="refresh">Refresh</button>
+          <div class="overview-actions">
+            <span id="sse-status" class="tag sse-status" role="status" aria-live="polite" hidden>Reconnecting</span>
+            <button type="button" id="refresh">Refresh</button>
+          </div>
         </div>
-        <div class="stats"><button type="button" id="filter-pending" aria-controls="devices" aria-pressed="false">Devices to review<strong id="pending-count">—</strong></button><button type="button" id="filter-active" aria-controls="devices" aria-pressed="false">Approved devices<strong id="active-count">—</strong></button><button type="button" id="filter-serving" aria-controls="reservations" aria-pressed="false">Serving tunnels<strong id="serving-count">—</strong></button><button type="button" id="filter-persistent" aria-controls="reservations" aria-pressed="false">Persistent routes<strong id="persistent-count">—</strong></button></div>
-        <details class="card guide" id="concepts-guide"><summary>How Carrothole works (quick guide)</summary>
+        <div class="stats">
+          <button type="button" id="filter-pending" aria-controls="devices" aria-pressed="false">
+            Devices to review
+            <strong id="pending-count">-</strong>
+          </button>
+          <button type="button" id="filter-active" aria-controls="devices" aria-pressed="false">
+            Approved devices
+            <strong id="active-count">-</strong>
+          </button>
+          <button type="button" id="filter-serving" aria-controls="reservations" aria-pressed="false">
+            Serving tunnels
+            <strong id="serving-count">-</strong>
+          </button>
+          <button type="button" id="filter-persistent" aria-controls="reservations" aria-pressed="false">
+            Persistent routes
+            <strong id="persistent-count">-</strong>
+          </button>
+        </div>
+        <details class="card guide" id="concepts-guide">
+          <summary>How Carrothole works (quick guide)</summary>
           <dl class="concept-list">
-            <div><dt>Device</dt><dd>A laptop, server, or container paired with <code>carrothole login</code> so it can open encrypted tunnels through this host.</dd></div>
-            <div><dt>Access grant</dt><dd>Permission telling an approved device which public hostnames or ports it may expose, for how long, and whether each new tunnel asks for your approval.</dd></div>
-            <div><dt>Tunnel / Route</dt><dd>A mapping from a public URL or port on Bunny CDN to a local service running on an approved device.</dd></div>
-            <div><dt>Temporary vs Persistent</dt><dd>Temporary tunnels disappear when the connector stops. Persistent routes keep their public name or port reserved while the device is offline.</dd></div>
+            <div>
+              <dt>Device</dt>
+              <dd>A laptop, server, or container paired with <code>carrothole login</code> so it can open encrypted tunnels through this host.</dd>
+            </div>
+            <div>
+              <dt>Access grant</dt>
+              <dd>Permission telling an approved device which public hostnames or ports it may expose, for how long, and whether each new tunnel asks for your approval.</dd>
+            </div>
+            <div>
+              <dt>Tunnel / Route</dt>
+              <dd>A mapping from a public URL or port on Bunny CDN to a local service running on an approved device.</dd>
+            </div>
+            <div>
+              <dt>Temporary vs Persistent</dt>
+              <dd>Temporary tunnels disappear when the connector stops. Persistent routes keep their public name or port reserved while the device is offline.</dd>
+            </div>
           </dl>
         </details>
         <div class="dashboard-grid">
@@ -39,21 +169,99 @@
             <p class="section-sub">Public hostnames and ports routed to your approved devices.</p>
             <button type="button" class="clear-filter" id="clear-reservations" hidden></button>
             <div id="reservations"></div>
-            <details class="secondary"><summary>About tunnel status</summary>
+            <details class="secondary">
+              <summary>About tunnel status</summary>
               <p>Route reservations keep a name or port assigned. Saved bindings and their status do not confirm a live tunnel. Serving means the host has an active forwarding worker. It does not check public reachability.</p>
             </details>
           </section>
         </div>
-        <details class="card history"><summary>Recent owner activity</summary><div id="activity"></div></details>
-        <details class="card history" id="passkeys-section"><summary>Owner passkeys</summary>
+        <section class="card telemetry-panel" id="telemetry-panel" aria-labelledby="telemetry-heading">
+          <h2 id="telemetry-heading">Traffic &amp; Telemetry</h2>
+          <p class="section-sub">In-memory telemetry (since host start / last 60m; resets to zero on container restart or redeploy).</p>
+          <div class="telemetry-kpis" id="telemetry-kpis">
+            <div class="kpi-card"><span>Host uptime</span><strong id="kpi-uptime">-</strong></div>
+            <div class="kpi-card"><span>Requests</span><strong id="kpi-requests">-</strong></div>
+            <div class="kpi-card"><span>Active connections</span><strong id="kpi-connections">-</strong></div>
+            <div class="kpi-card"><span>Latency (avg / p50 / p95)</span><strong id="kpi-latency">-</strong></div>
+            <div class="kpi-card"><span>Status (2xx / 4xx / 5xx)</span><strong id="kpi-status">-</strong></div>
+            <div class="kpi-card"><span>Traffic (In / Out)</span><strong id="kpi-traffic">-</strong></div>
+          </div>
+          <div class="telemetry-charts">
+            <div class="chart-box">
+              <h3>Requests &amp; errors (60m)</h3>
+              <div id="chart-requests"></div>
+            </div>
+            <div class="chart-box">
+              <h3>Traffic bytes In / Out (60m)</h3>
+              <div id="chart-traffic"></div>
+            </div>
+          </div>
+          <div class="telemetry-breakdowns">
+            <div class="breakdown-box">
+              <h3>Per-tunnel breakdown</h3>
+              <div id="telemetry-tunnels"></div>
+            </div>
+            <div class="breakdown-box">
+              <h3>Per-device breakdown</h3>
+              <div id="telemetry-devices"></div>
+            </div>
+          </div>
+        </section>
+        <details class="card history" id="activity-section">
+          <summary>Recent owner activity</summary>
+          <div class="activity-controls">
+            <div class="activity-filter-field">
+              <label for="activity-search">Search activity</label>
+              <input
+                id="activity-search"
+                type="search"
+                maxlength="64"
+                pattern="[A-Za-z0-9._:-]*"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Event or enr_... ID"
+              >
+            </div>
+            <div class="activity-filter-field">
+              <label for="activity-actor">Actor</label>
+              <select id="activity-actor">
+                <option value="">All actors</option>
+                <option value="owner-key">Owner key</option>
+                <option value="passkey">Passkey</option>
+                <option value="device">Device</option>
+              </select>
+            </div>
+            <div class="activity-pagination">
+              <span id="activity-range" class="meta" aria-live="polite">Showing 0 of 0</span>
+              <button type="button" id="activity-prev" disabled>Prev</button>
+              <button type="button" id="activity-next" disabled>Next</button>
+            </div>
+          </div>
+          <p id="activity-status" class="field-hint" role="status"></p>
+          <div id="activity"></div>
+        </details>
+        <details class="card history" id="passkeys-section">
+          <summary>Owner passkeys</summary>
           <p id="passkeys-message" role="status">Manage passkeys for owner access and team backup.</p>
           <div id="passkey-list"></div>
-          <button type="button" id="add-passkey-button">Add passkey</button>
+          <div class="passkey-add-row">
+            <label for="add-passkey-label">Passkey label (optional)</label>
+            <input
+              id="add-passkey-label"
+              type="text"
+              maxlength="64"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="e.g. Backup YubiKey"
+            >
+            <button type="button" id="add-passkey-button">Add passkey</button>
+          </div>
         </details>
         <section id="device-access" hidden aria-label="Device access">
           <section id="device-requests" hidden>
             <h3>Route requests</h3>
-            <p id="request-message" role="status"></p><div id="request-list"></div>
+            <p id="request-message" role="status"></p>
+            <div id="request-list"></div>
           </section>
           <div class="access-heading">
             <h3>Active grants</h3>
@@ -65,20 +273,86 @@
             <summary>Advanced grant settings</summary>
             <p>Use a custom grant for port ranges, private networks or different limits.</p>
             <form id="grant-form" class="grant-form">
-          <fieldset><legend>Public scope</legend><label for="grant-protocol">Protocol</label><select id="grant-protocol"><option value="http">HTTP hostname</option><option value="tcp">TCP port range</option><option value="udp">UDP port range</option></select>
-            <div id="grant-host-field"><label for="grant-host">Exact public hostname</label><input id="grant-host" name="hostname" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="253" placeholder="app.example.com" required><small>Only this hostname will be covered; wildcards are not accepted.</small></div>
-            <div id="grant-ports-field" hidden><label for="grant-port-first">Public port range</label><div class="port-range"><input id="grant-port-first" type="number" min="1" max="65535" value="2222" aria-label="First public port"><span>to</span><input id="grant-port-last" type="number" min="1" max="65535" value="2222" aria-label="Last public port"></div><small>Both endpoints are included. Keep the range as narrow as possible; a grant can cover up to 4,096 ports.</small></div>
-          </fieldset>
-          <fieldset><legend>Consent and limits</legend><label for="grant-consent">Route approval</label><select id="grant-consent"><option value="confirm" selected>Confirm each route request</option><option value="automatic">Allow matching route requests automatically</option></select><small>Automatic consent lets this device publish matching routes without another owner prompt.</small>
-            <label for="grant-expiry">Grant expires after</label><select id="grant-expiry"><option value="86400" selected>1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option></select>
-            <label for="grant-route-lifetime">Maximum lifetime for each route</label><select id="grant-route-lifetime"><option value="3600" selected>1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option></select>
-            <label for="grant-quota">Open route requests allowed</label><input id="grant-quota" type="number" min="1" max="64" value="1" required>
-            <label class="check"><input id="grant-private" type="checkbox"> Allow forwarding to other devices on the local/private network (off = localhost only)</label>
-            <label class="check"><input id="grant-persistent" type="checkbox"> Allow persistent routes that stay reserved while offline</label>
-          </fieldset>
-          <div class="grant-review" id="grant-review" aria-live="polite"></div>
-          <button id="grant-submit" class="primary" type="submit" disabled>Create grant with passkey</button>
-        </form>
+              <fieldset>
+                <legend>Public scope</legend>
+                <label for="grant-protocol">Protocol</label>
+                <select id="grant-protocol">
+                  <option value="http">HTTP hostname</option>
+                  <option value="tcp">TCP port range</option>
+                  <option value="udp">UDP port range</option>
+                </select>
+                <div id="grant-host-field">
+                  <label for="grant-host">Exact public hostname</label>
+                  <input
+                    id="grant-host"
+                    name="hostname"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    maxlength="253"
+                    placeholder="app.example.com"
+                    required
+                  >
+                  <small>Only this hostname will be covered; wildcards are not accepted.</small>
+                </div>
+                <div id="grant-ports-field" hidden>
+                  <label for="grant-port-first">Public port range</label>
+                  <div class="port-range">
+                    <input
+                      id="grant-port-first"
+                      type="number"
+                      min="1"
+                      max="65535"
+                      value="2222"
+                      aria-label="First public port"
+                    >
+                    <span>to</span>
+                    <input
+                      id="grant-port-last"
+                      type="number"
+                      min="1"
+                      max="65535"
+                      value="2222"
+                      aria-label="Last public port"
+                    >
+                  </div>
+                  <small>Both endpoints are included. Keep the range as narrow as possible; a grant can cover up to 4,096 ports.</small>
+                </div>
+              </fieldset>
+              <fieldset>
+                <legend>Consent and limits</legend>
+                <label for="grant-consent">Route approval</label>
+                <select id="grant-consent">
+                  <option value="confirm" selected>Confirm each route request</option>
+                  <option value="automatic">Allow matching route requests automatically</option>
+                </select>
+                <small>Automatic consent lets this device publish matching routes without another owner prompt.</small>
+                <label for="grant-expiry">Grant expires after</label>
+                <select id="grant-expiry">
+                  <option value="86400" selected>1 day</option>
+                  <option value="604800">7 days</option>
+                  <option value="2592000">30 days</option>
+                </select>
+                <label for="grant-route-lifetime">Maximum lifetime for each route</label>
+                <select id="grant-route-lifetime">
+                  <option value="3600" selected>1 hour</option>
+                  <option value="86400">1 day</option>
+                  <option value="604800">7 days</option>
+                </select>
+                <label for="grant-quota">Open route requests allowed</label>
+                <input id="grant-quota" type="number" min="1" max="64" value="1" required>
+                <label class="check">
+                  <input id="grant-private" type="checkbox">
+                  Allow forwarding to other devices on the local/private network (off = localhost only)
+                </label>
+                <label class="check">
+                  <input id="grant-persistent" type="checkbox">
+                  Allow persistent routes that stay reserved while offline
+                </label>
+              </fieldset>
+              <div class="grant-review" id="grant-review" aria-live="polite"></div>
+              <button id="grant-submit" class="primary" type="submit" disabled>Create grant with passkey</button>
+            </form>
           </details>
         </section>
       </section>
@@ -89,7 +363,10 @@
         <form id="approval-form" class="grant-form">
           <fieldset id="approval-fields">
             <legend>Verify device</legend>
-            <label class="check" id="approval-verification"><input id="approval-verified" type="checkbox" required autofocus> The verification phrases match</label>
+            <label class="check" id="approval-verification">
+              <input id="approval-verified" type="checkbox" required autofocus>
+              The verification phrases match
+            </label>
             <fieldset aria-describedby="approval-scope-help">
               <legend>Device access</legend>
               <div class="access-presets">
@@ -98,25 +375,57 @@
               </div>
               <p><strong>Trusted</strong> selects every listed hostname or port for automatic access for 1 year. <strong>Restricted</strong> lets you pick individual hostnames/ports and custom limits. New ports need a separate review.</p>
               <p id="approval-scope-help">Choose up to 16 exact hostnames or ports. By default, tunnels can only reach services running on that device itself (localhost / 127.0.0.1).</p>
-              <label class="check" id="approval-dynamic-choice" hidden><input type="checkbox" id="approval-dynamic"><span id="approval-dynamic-label"></span></label>
+              <label class="check" id="approval-dynamic-choice" hidden>
+                <input type="checkbox" id="approval-dynamic">
+                <span id="approval-dynamic-label"></span>
+              </label>
               <div id="approval-scopes"></div>
               <label for="approval-host">Add an exact HTTP hostname</label>
               <div class="approval-add-scope">
-                <input id="approval-host" type="text" placeholder="app.example.com" maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false">
+                <input
+                  id="approval-host"
+                  type="text"
+                  placeholder="app.example.com"
+                  maxlength="253"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                >
                 <button id="approval-add-host" type="button">Add hostname</button>
               </div>
               <p id="approval-scope-message" role="status"></p>
             </fieldset>
-            <label id="approval-identity-only-choice" class="check"><input id="approval-identity-only" type="checkbox" required> Approve this device now without granting any tunnel hostnames yet (you can add access later)</label>
+            <label id="approval-identity-only-choice" class="check">
+              <input id="approval-identity-only" type="checkbox" required>
+              Approve this device now without granting any tunnel hostnames yet (you can add access later)
+            </label>
             <div id="approval-options" hidden>
-              <label class="check"><input id="approval-persistent" type="checkbox"> Allow persistent routes that stay reserved while offline</label>
-              <label class="check"><input id="approval-confirm" type="checkbox"> Require my confirmation for each route request</label>
+              <label class="check">
+                <input id="approval-persistent" type="checkbox">
+                Allow persistent routes that stay reserved while offline
+              </label>
+              <label class="check">
+                <input id="approval-confirm" type="checkbox">
+                Require my confirmation for each route request
+              </label>
               <details id="approval-advanced" class="grant-advanced">
                 <summary>Advanced limits</summary>
                 <div class="approval-limits">
-                  <label for="approval-expiry">Grant expires after</label><select id="approval-expiry"><option value="86400" selected>1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option><option value="31536000">1 year</option></select>
-                  <label for="approval-lifetime">Maximum lifetime for each route</label><select id="approval-lifetime"><option value="3600" selected>1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option></select>
-                  <label for="approval-quota">Max active tunnels allowed per hostname or port</label><input id="approval-quota" type="number" min="1" max="64" value="1" required>
+                  <label for="approval-expiry">Grant expires after</label>
+                  <select id="approval-expiry">
+                    <option value="86400" selected>1 day</option>
+                    <option value="604800">7 days</option>
+                    <option value="2592000">30 days</option>
+                    <option value="31536000">1 year</option>
+                  </select>
+                  <label for="approval-lifetime">Maximum lifetime for each route</label>
+                  <select id="approval-lifetime">
+                    <option value="3600" selected>1 hour</option>
+                    <option value="86400">1 day</option>
+                    <option value="604800">7 days</option>
+                  </select>
+                  <label for="approval-quota">Max active tunnels allowed per hostname or port</label>
+                  <input id="approval-quota" type="number" min="1" max="64" value="1" required>
                 </div>
               </details>
             </div>

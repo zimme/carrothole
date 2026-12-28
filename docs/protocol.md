@@ -39,8 +39,52 @@ and session state before dispatch. When a check cannot get capacity or times out
 after 250 ms, the host declines new forwarding. Existing HTTP and TCP streams
 can survive brief contention. A route worker retires when a check is still busy
 one second after its most recent successful check. Confirmed denial cancels the
-worker immediately. Preserve backpressure and propagate cancellation.
+worker immediately. Before forwarding to an origin, the HTTP bridge strips hop-by-hop,
+internal `x-carrothole-*`, and proxy forwarding/client-IP spoofing headers
+(`forwarded`, `x-forwarded-*`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`,
+`x-client-ip`, `x-originating-ip`, `via`), setting `x-forwarded-host` and
+`x-forwarded-proto: https` from the validated route. Preserve backpressure and
+propagate cancellation.
 See [HTTP tests](../tests/http_bridge.rs) and [cleanup timing](development.md#http-through-a-separate-application-cdn).
+
+## Owner dashboard and control API
+
+The management HTTP API exposes the following endpoints alongside enrollment, grant,
+and route-request operations (see [control operations](rfcs/control.openapi.yaml)):
+
+- **Bootstrap status:** unauthenticated `GET /api/v1/owner/bootstrap-status` returns
+  only `{ "needsFirstPasskey": true|false }` so the dashboard expands initial
+  passkey registration only when zero active passkeys exist.
+- **Passkey labels and AAGUID:** `POST /api/v1/owner/passkeys/finish` and
+  `/add/finish` accept an optional 1 to 64 character `label` and extract the
+  16-byte authenticator `aaguid`. `GET /api/v1/owner/passkeys` returns `rpId`,
+  `userId`, and each credential's `label` and UUID `aaguid`;
+  `POST /api/v1/owner/passkeys/{credentialId}/label` updates the label.
+- **Live presence, activity, and telemetry:** `GET /api/v1/owner/overview` includes
+  per-device `presence` (`online`, `transport`, `connectedAt`, `lastSeenAt`) and
+  `stoppable` state on open reservations. `GET /api/v1/owner/activity` provides
+  bounded search and filtering (`limit`, `offset`, `actor`, `q`).
+  `GET /api/v1/owner/metrics` returns in-memory process-local telemetry (since host
+  start / last 60m; resets to zero on container restart or redeploy): uptime,
+  HTTP/TCP/UDP request and byte totals, TTFB latency (`avg`, `p50`, `p95`), 60-minute
+  series buckets, and bounded per-tunnel/per-device counters.
+- **Authenticated SSE stream:** `GET /api/v1/owner/events` returns
+  `X-Accel-Buffering: no`, authenticates on initial connect (emitting `Set-Cookie` only
+  if rotated on connect), caps concurrent subscribers at 8 (`503` when full) and stream
+  lifetime at 900 seconds, emits an initial `snapshot` and 1-second debounced `update`
+  events carrying `overview`, `metrics`, `presence`, `devices` (up to 100 items),
+  `devicesTruncated`, `suggestions`, `pendingReviewCount`, and `activeDeviceCount` (so
+  new `carrothole login` enrollments refresh the Devices panel automatically), runs
+  read-only non-rotating `session_is_active` checks on 15-second keepalive ticks
+  (advancing uptime and the 60-minute rolling window while idle, and emitting
+  `event: expired` and closing if revoked), and exits immediately on host shutdown.
+- **Stop live route:** `POST /api/v1/owner/route-requests/{requestId}/stop`
+  requires a passkey command signed for `OwnerAction::StopRoute` (`"route.stop"`),
+  the request digest, and the current enrollment revision. `Store::stop_route`
+  transitions `awaiting` or `approved` requests to `released`, advances the
+  revision, queues cleanup via schema trigger without deleting `route_reservations`,
+  and triggers immediate cancellation on active HTTP/TCP/UDP listeners followed by
+  disconnected route retirement.
 
 ## Viewer upgrades
 
@@ -49,9 +93,22 @@ check the HTTP/1.1 GET, one version-13 key, a single Upgrade connection token, a
 the handshake response bound to that key. Forward a selected subprotocol only if
 offered. Extensions are stripped from requests and rejected on responses. No arbitrary
 protocol or CONNECT tunneling is allowed. The connection task owns the bounded
-bidirectional copy until closure, idle timeout or lease cancellation. The
+bidirectional copy until closure, idle timeout or lease cancellation. In
+declarative `carrothole.json` deployments, `websocket_hosts` (up to 128 lowercase
+FQDNs, strict subset of `application_hostnames`, excluding the management hostname)
+configures `CARROTHOLE_WEBSOCKET_HOSTS` and enables `EnableWebSockets` on the
+application Pull Zone only when non-empty. The
 [session tests](../src/client/tests.rs) exercise a WebSocket beside SSE over both
 transports. This is local evidence only.
+
+## Connector service CLI
+
+`carrothole service install [--state-dir <path>] [--transport auto|quic|wss]`,
+`carrothole service uninstall`, and `carrothole service status` manage user-scoped
+background services (`launchd` `dev.carrothole.connector` on macOS and
+`systemd --user` `carrothole-connector.service` on Linux). Generated commands invoke
+`carrothole connector` (with `--quic` or `--wss` when selected) and set
+`CARROTHOLE_STATE_DIR` to the validated absolute state directory path.
 
 ## UDP listeners
 

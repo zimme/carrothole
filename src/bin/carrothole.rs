@@ -1,5 +1,5 @@
 //! CLI entry point. Device enrollment and command dispatch.
-use carrothole::cli::{Intent, parse_command};
+use carrothole::cli::{Intent, ServiceCommand, parse_command};
 use serde_json::json;
 use std::{process::ExitCode, time::Duration};
 
@@ -16,6 +16,10 @@ Connect this device:
                                               Pair this device with a host
   carrothole connector [--wss|--quic]         Keep the tunnel connection open
   carrothole connector --trust-cert <path>    Connect using a pinned DER cert
+  carrothole service install [--state-dir <path>] [--transport auto|quic|wss]
+                                              Install connector background service
+  carrothole service uninstall [--json]       Remove connector background service
+  carrothole service status [--json]          Check connector background service
 
 Expose local services (run while connector is open):
   carrothole http <local-port> [--name <label>] [--persistent] [--wait] [--json]
@@ -66,6 +70,9 @@ Run the connector
   Plain carrothole connector tries QUIC if advertised and automatically falls back to WSS.
   Use --wss to force HTTPS WebSocket transport, --quic for direct QUIC only, or
   --trust-cert with the host's independently verified public DER certificate for direct QUIC.
+  To run the connector persistently in the background via launchd (macOS) or systemd --user
+  (Linux), use: carrothole service install [--state-dir <path>] [--transport auto|quic|wss]
+  Check or remove it with: carrothole service status | carrothole service uninstall
 
 Requesting routes
   The port after http/tcp/udp is the destination port on this device (loopback by
@@ -505,6 +512,71 @@ async fn main() -> ExitCode {
                             }
                         }
                     }
+                    Intent::Service(command) => match command {
+                        ServiceCommand::Install {
+                            state_dir,
+                            transport,
+                        } => match carrothole::client::service::install(
+                            state_dir.as_deref(),
+                            transport,
+                        ) {
+                            Ok(outcome) => {
+                                if parsed.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string(&outcome)
+                                            .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+                                    );
+                                } else {
+                                    println!("{}", outcome.message);
+                                }
+                            }
+                            Err(error) => {
+                                emit_error(parsed.json, &error);
+                                return ExitCode::from(69);
+                            }
+                        },
+                        ServiceCommand::Uninstall => match carrothole::client::service::uninstall()
+                        {
+                            Ok(outcome) => {
+                                if parsed.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string(&outcome)
+                                            .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+                                    );
+                                } else {
+                                    println!("{}", outcome.message);
+                                }
+                            }
+                            Err(error) => {
+                                emit_error(parsed.json, &error);
+                                return ExitCode::from(69);
+                            }
+                        },
+                        ServiceCommand::Status => match carrothole::client::service::status() {
+                            Ok(outcome) => {
+                                if parsed.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string(&outcome)
+                                            .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+                                    );
+                                } else {
+                                    println!("Service ({}): {}", outcome.platform, outcome.detail);
+                                    println!("  Definition: {}", outcome.definition_path);
+                                    println!(
+                                        "  Installed: {}, Enabled: {}, Running: {}",
+                                        outcome.installed, outcome.enabled, outcome.running
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                emit_error(parsed.json, &error);
+                                return ExitCode::from(69);
+                            }
+                        },
+                    },
                     intent => {
                         let result =
                             match carrothole::config::ConnectorConfig::from_lookup_or_default(|k| {

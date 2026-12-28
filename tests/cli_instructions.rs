@@ -24,6 +24,9 @@ fn instructions_explain_safe_setup_runtime_and_route_states() {
         "No command prints a private key",
         "one-time authorization signature",
         "docs/development.md",
+        "carrothole service install",
+        "carrothole service status",
+        "carrothole service uninstall",
     ] {
         assert!(help.contains(required), "help is missing {required:?}");
     }
@@ -44,7 +47,11 @@ fn short_help_is_identical_and_does_not_read_state() {
 
     assert!(long.status.success());
     assert!(short.status.success());
-    assert!(String::from_utf8_lossy(&long.stdout).contains("carrothole instructions"));
+    let help = String::from_utf8_lossy(&long.stdout);
+    assert!(help.contains("carrothole instructions"));
+    assert!(help.contains("carrothole service install"));
+    assert!(help.contains("carrothole service uninstall"));
+    assert!(help.contains("carrothole service status"));
     assert_eq!(long.stdout, short.stdout);
     assert!(long.stderr.is_empty());
 }

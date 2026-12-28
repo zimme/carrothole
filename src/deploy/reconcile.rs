@@ -4,12 +4,12 @@
 //! - One region, one replica, one persistent volume mounted at `/data`
 //! - Two CDN endpoints: `application` (8081) and `management` (8080)
 //! - Caching and origin retries disabled on both Pull Zones, `AddHostHeader: true`
-//! - Legacy TLS 1.0/1.1 disabled; WebSockets enabled only on management
+//! - Legacy TLS 1.0/1.1 disabled; WebSockets enabled on management and configured `websocket_hosts`
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{thread, time::Duration};
+use std::{collections::BTreeSet, thread, time::Duration};
 
 use super::{
     bunny_client::BunnyTransport,
@@ -249,6 +249,11 @@ fn desired_env(
         ),
         ("CARROTHOLE_STATE_DIR".to_owned(), "/data/state".to_owned()),
     ];
+    if !manifest.websocket_hosts.is_empty() {
+        let mut ws_hosts = manifest.websocket_hosts.clone();
+        ws_hosts.sort();
+        entries.push(("CARROTHOLE_WEBSOCKET_HOSTS".to_owned(), ws_hosts.join(",")));
+    }
     match manifest.provisioning.mode {
         ProvisioningMode::Reviewed => {}
         ProvisioningMode::Integrated => {
@@ -567,6 +572,133 @@ fn relative_dns_name(domain: &str, hostname: &str) -> String {
     }
 }
 
+fn record_fqdn(domain: &str, name: &str) -> String {
+    let trimmed = name.trim().to_ascii_lowercase();
+    let dom = domain.to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "@" {
+        dom
+    } else if trimmed == dom || trimmed.ends_with(&format!(".{dom}")) {
+        trimmed
+    } else {
+        format!("{trimmed}.{dom}")
+    }
+}
+
+fn worker_owned_dns_hosts(domain: &str, zone: Option<&ExistingDnsZone>) -> BTreeSet<String> {
+    let mut hosts = BTreeSet::new();
+    let Some(zone) = zone else {
+        return hosts;
+    };
+    for r in &zone.records {
+        let is_worker = r
+            .get("Comment")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.starts_with("carrothole:v1:"));
+        if is_worker && let Some(name) = r.get("Name").and_then(Value::as_str) {
+            hosts.insert(record_fqdn(domain, name));
+        }
+    }
+    hosts
+}
+
+fn is_worker_owned_host(
+    host: &str,
+    manifest: &HostManifest,
+    worker_dns_hosts: &BTreeSet<String>,
+) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if worker_dns_hosts.contains(&lower) {
+        return true;
+    }
+    if let Some(zone_domain) = manifest.provisioning.worker_dns_zone_domain.as_deref() {
+        let zone = zone_domain.to_ascii_lowercase();
+        if lower == zone || lower.ends_with(&format!(".{zone}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pullzone_prunable_hosts(
+    pz: &Value,
+    manifest: &HostManifest,
+    dns_zone: Option<&ExistingDnsZone>,
+) -> Vec<(String, bool)> {
+    if manifest.provisioning.mode == ProvisioningMode::Integrated && dns_zone.is_none() {
+        return Vec::new();
+    }
+    let Some(arr) = pz.get("Hostnames").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let desired_app: BTreeSet<String> = manifest
+        .application_hostnames
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    let mgmt_lower = manifest.management_hostname().to_ascii_lowercase();
+    let worker_dns_hosts = worker_owned_dns_hosts(&manifest.domain, dns_zone);
+    let mut prunable = Vec::new();
+    for h in arr {
+        let is_system_or_managed = h
+            .get("IsSystemHostname")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || h.get("IsManagedHostname")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if is_system_or_managed {
+            continue;
+        }
+        let Some(val) = h.get("Value").and_then(Value::as_str) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        let lower = val.to_ascii_lowercase();
+        if desired_app.contains(&lower)
+            || lower == mgmt_lower
+            || is_worker_owned_host(&lower, manifest, &worker_dns_hosts)
+        {
+            continue;
+        }
+        let has_cert = h
+            .get("HasCertificate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        prunable.push((val.to_owned(), has_cert));
+    }
+    prunable
+}
+
+fn orphaned_managed_dns_records(
+    zone: &ExistingDnsZone,
+    manifest: &HostManifest,
+) -> Vec<(u64, String)> {
+    let mut desired: BTreeSet<String> = manifest
+        .application_hostnames
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    desired.insert(manifest.management_hostname().to_ascii_lowercase());
+    let mut orphaned = Vec::new();
+    for r in &zone.records {
+        let rec_type = r.get("Type").and_then(Value::as_u64);
+        let comment = r.get("Comment").and_then(Value::as_str);
+        if rec_type == Some(DNS_TYPE_CNAME)
+            && comment == Some("carrothole-managed")
+            && let Some(id) = r.get("Id").and_then(Value::as_u64)
+        {
+            let name = r.get("Name").and_then(Value::as_str).unwrap_or_default();
+            let fqdn = record_fqdn(&zone.domain, name);
+            if !desired.contains(&fqdn) {
+                orphaned.push((id, fqdn));
+            }
+        }
+    }
+    orphaned
+}
+
 fn find_dns_record(zone: &ExistingDnsZone, relative: &str) -> Option<(u64, u64, String)> {
     for r in &zone.records {
         let name = r.get("Name").and_then(Value::as_str).unwrap_or_default();
@@ -689,7 +821,7 @@ pub fn plan(manifest: &HostManifest, transport: &mut dyn BunnyTransport) -> Resu
             "application",
             app_pz_id,
             app_pz_data.as_ref(),
-            false,
+            !manifest.websocket_hosts.is_empty(),
             manifest.application_hostnames.clone(),
         ),
     ] {
@@ -718,6 +850,25 @@ pub fn plan(manifest: &HostManifest, transport: &mut dyn BunnyTransport) -> Resu
                             resource: format!("tls:{host}"),
                             action: "ensure".to_owned(),
                             detail: format!("request free TLS and enable ForceSSL for {host}"),
+                        });
+                    }
+                }
+                if label == "application" {
+                    for (host, has_cert) in pullzone_prunable_hosts(pz, manifest, dns_zone.as_ref())
+                    {
+                        if has_cert {
+                            actions.push(PlanAction {
+                                resource: format!("tls:{host}"),
+                                action: "remove".to_owned(),
+                                detail: format!(
+                                    "remove TLS certificate for {host} from application Pull Zone {id}"
+                                ),
+                            });
+                        }
+                        actions.push(PlanAction {
+                            resource: format!("hostname:{host}"),
+                            action: "remove".to_owned(),
+                            detail: format!("remove {host} from application Pull Zone {id}"),
                         });
                     }
                 }
@@ -762,6 +913,15 @@ pub fn plan(manifest: &HostManifest, transport: &mut dyn BunnyTransport) -> Resu
                     action: "ensure".to_owned(),
                     detail: format!("point {host} to generated Pull Zone CDN hostname"),
                 }),
+            }
+        }
+        if let Some(zone) = &dns_zone {
+            for (rec_id, fqdn) in orphaned_managed_dns_records(zone, manifest) {
+                actions.push(PlanAction {
+                    resource: format!("dns_record:{fqdn}"),
+                    action: "remove".to_owned(),
+                    detail: format!("delete orphaned carrothole-managed CNAME record {rec_id}"),
+                });
             }
         }
     }
@@ -995,7 +1155,7 @@ fn apply_with_tls_delays(
         (
             "application",
             app_pz_id,
-            false,
+            !manifest.websocket_hosts.is_empty(),
             manifest.application_hostnames.clone(),
         ),
     ] {
@@ -1047,6 +1207,32 @@ fn apply_with_tls_delays(
                     pending_tls.push(host.clone());
                 }
             }
+        }
+        if label == "application" {
+            for (host, has_cert) in pullzone_prunable_hosts(&pz, manifest, dns_zone.as_ref()) {
+                if has_cert {
+                    transport.request(
+                        "DELETE",
+                        &format!("/pullzone/{pz_id}/removeCertificate"),
+                        Some(&json!({ "Hostname": host })),
+                    )?;
+                }
+                transport.request(
+                    "DELETE",
+                    &format!("/pullzone/{pz_id}/removeHostname"),
+                    Some(&json!({ "Hostname": host })),
+                )?;
+            }
+        }
+    }
+
+    if let Some(zone) = &dns_zone {
+        for (rec_id, _fqdn) in orphaned_managed_dns_records(zone, manifest) {
+            transport.request(
+                "DELETE",
+                &format!("/dnszone/{}/records/{rec_id}", zone.id),
+                None,
+            )?;
         }
     }
 
@@ -1212,14 +1398,55 @@ mod tests {
                 ("GET", "/dnszone/100") => Ok(self.zones[0].clone()),
                 ("PUT", "/dnszone/100/records") => {
                     let mut rec = body.unwrap().clone();
-                    rec["Id"] = json!(self.zones[0]["Records"].as_array().unwrap().len() + 1);
+                    let next_id = self.zones[0]["Records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|r| r.get("Id").and_then(Value::as_u64))
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    rec["Id"] = json!(next_id);
                     self.zones[0]["Records"]
                         .as_array_mut()
                         .unwrap()
                         .push(rec.clone());
                     Ok(rec)
                 }
+                ("DELETE", p) if p.starts_with("/dnszone/100/records/") => {
+                    let rec_id: u64 = p
+                        .strip_prefix("/dnszone/100/records/")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let records = self.zones[0]["Records"].as_array_mut().unwrap();
+                    let before = records.len();
+                    records.retain(|r| r.get("Id").and_then(Value::as_u64) != Some(rec_id));
+                    assert!(
+                        records.len() < before,
+                        "deleted missing DNS record {rec_id}"
+                    );
+                    Ok(Value::Null)
+                }
                 ("GET", "/mc/apps") => Ok(json!({ "items": self.apps })),
+                ("PUT", "/mc/apps/app-123") => {
+                    let mut app = body.unwrap().clone();
+                    if let (Some(prev_eps), Some(new_eps)) = (
+                        self.apps[0]
+                            .pointer("/containerTemplates/0/endpoints")
+                            .and_then(Value::as_array),
+                        app.pointer_mut("/containerTemplates/0/endpoints")
+                            .and_then(Value::as_array_mut),
+                    ) {
+                        for (prev, next) in prev_eps.iter().zip(new_eps.iter_mut()) {
+                            if let Some(pz) = prev.get("pullZoneId") {
+                                next["pullZoneId"] = pz.clone();
+                            }
+                        }
+                    }
+                    self.apps[0] = app.clone();
+                    Ok(app)
+                }
                 ("POST", "/mc/apps") => {
                     let mut app = body.unwrap().clone();
                     app["id"] = json!("app-123");
@@ -1264,6 +1491,32 @@ mod tests {
                         }));
                     Ok(Value::Null)
                 }
+                ("DELETE", "/pullzone/201/removeCertificate") => {
+                    let host = body.unwrap()["Hostname"].as_str().unwrap().to_owned();
+                    self.set_hostname_flag(&host, "HasCertificate", false);
+                    Ok(Value::Null)
+                }
+                ("DELETE", "/pullzone/201/removeHostname") => {
+                    let host = body.unwrap()["Hostname"].as_str().unwrap();
+                    let arr = self.pullzones[0]["Hostnames"].as_array_mut().unwrap();
+                    let pos = arr
+                        .iter()
+                        .position(|h| {
+                            h.get("Value")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| v.eq_ignore_ascii_case(host))
+                        })
+                        .expect("hostname must exist before removeHostname");
+                    assert!(
+                        !arr[pos]
+                            .get("HasCertificate")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        "removeCertificate must be called before removeHostname"
+                    );
+                    arr.remove(pos);
+                    Ok(Value::Null)
+                }
                 ("GET", p) if p.starts_with("/pullzone/loadFreeCertificate?hostname=") => {
                     self.tls_attempts += 1;
                     if self.tls_attempts <= self.fail_tls_attempts {
@@ -1296,6 +1549,7 @@ mod tests {
             owner_public_key: "b".repeat(64),
             channel: ReleaseChannel::Rc,
             application_hostnames: vec!["api.example.com".to_owned()],
+            websocket_hosts: Vec::new(),
             manage_dns: true,
             volume_size_gb: 1,
             application_name: None,
@@ -1387,5 +1641,297 @@ mod tests {
             "expected converged plan: {:?}",
             second_plan.actions
         );
+    }
+
+    #[test]
+    fn websocket_hosts_configures_env_and_application_pullzone_websockets() {
+        let mut manifest = test_manifest();
+        manifest.websocket_hosts = vec!["api.example.com".to_owned()];
+        let mut mock = MockBunny::new();
+
+        let first_plan = plan(&manifest, &mut mock).unwrap();
+        assert!(
+            first_plan
+                .actions
+                .iter()
+                .any(|a| a.resource == "pullzone:application"
+                    && a.detail.contains("websockets=true"))
+        );
+
+        apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            Some(&first_plan.plan_hash),
+            &[Duration::ZERO, Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+
+        assert_eq!(mock.pullzones[0]["EnableWebSockets"], json!(true));
+        assert_eq!(mock.pullzones[1]["EnableWebSockets"], json!(true));
+        let env = mock.apps[0]["containerTemplates"][0]["environmentVariables"]
+            .as_array()
+            .unwrap();
+        assert!(env.iter().any(|e| {
+            e["name"] == "CARROTHOLE_WEBSOCKET_HOSTS" && e["value"] == "api.example.com"
+        }));
+        assert!(plan(&manifest, &mut mock).unwrap().actions.is_empty());
+
+        manifest.websocket_hosts.clear();
+        let disable_plan = plan(&manifest, &mut mock).unwrap();
+        assert!(disable_plan.actions.iter().any(|a| {
+            a.resource == "pullzone:application:201" && a.detail.contains("websockets=false")
+        }));
+        apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            Some(&disable_plan.plan_hash),
+            &[Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+        assert_eq!(mock.pullzones[0]["EnableWebSockets"], json!(false));
+        assert_eq!(mock.pullzones[1]["EnableWebSockets"], json!(true));
+        let env_after = mock.apps[0]["containerTemplates"][0]["environmentVariables"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !env_after
+                .iter()
+                .any(|e| e["name"] == "CARROTHOLE_WEBSOCKET_HOSTS")
+        );
+        assert!(plan(&manifest, &mut mock).unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn prunes_removed_application_hostnames_and_orphaned_managed_cnames_safely() {
+        let mut manifest = test_manifest();
+        manifest.application_hostnames =
+            vec!["api.example.com".to_owned(), "old.example.com".to_owned()];
+        let mut mock = MockBunny::new();
+        apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            None,
+            &[Duration::ZERO, Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+
+        // Add protected Bunny-managed hostname, dynamic worker DNS/PZ hostname, and manual user record.
+        mock.pullzones[0]["Hostnames"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Value": "managed-alias.b-cdn.net",
+                "IsSystemHostname": false,
+                "IsManagedHostname": true,
+                "HasCertificate": true,
+                "ForceSSL": true
+            }));
+        mock.pullzones[0]["Hostnames"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Value": "dyn.example.com",
+                "IsSystemHostname": false,
+                "IsManagedHostname": false,
+                "HasCertificate": true,
+                "ForceSSL": true
+            }));
+        mock.zones[0]["Records"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Id": 91,
+                "Name": "dyn",
+                "Type": DNS_TYPE_CNAME,
+                "Value": "app-201.b-cdn.net",
+                "Comment": "carrothole:v1:deadbeef"
+            }));
+        mock.zones[0]["Records"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Id": 92,
+                "Name": "manual",
+                "Type": DNS_TYPE_CNAME,
+                "Value": "other.example.net"
+            }));
+
+        manifest.application_hostnames = vec!["api.example.com".to_owned()];
+        let prune_plan = plan(&manifest, &mut mock).unwrap();
+        assert!(
+            prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource == "tls:old.example.com" && a.action == "remove")
+        );
+        assert!(
+            prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource == "hostname:old.example.com" && a.action == "remove")
+        );
+        assert!(
+            prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource == "dns_record:old.example.com" && a.action == "remove")
+        );
+        assert!(
+            !prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource.contains("dyn.example.com"))
+        );
+        assert!(
+            !prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource.contains("manual.example.com"))
+        );
+        assert!(
+            !prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource.contains("managed-alias"))
+        );
+
+        mock.calls.clear();
+        apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            Some(&prune_plan.plan_hash),
+            &[Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+
+        let rem_cert_idx = mock
+            .calls
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p == "/pullzone/201/removeCertificate")
+            .expect("removeCertificate must be called");
+        let rem_host_idx = mock
+            .calls
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p == "/pullzone/201/removeHostname")
+            .expect("removeHostname must be called");
+        assert!(rem_cert_idx < rem_host_idx);
+
+        let app_hosts: Vec<_> = mock.pullzones[0]["Hostnames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h.get("Value").and_then(Value::as_str))
+            .collect();
+        assert!(app_hosts.contains(&"api.example.com"));
+        assert!(app_hosts.contains(&"dyn.example.com"));
+        assert!(app_hosts.contains(&"managed-alias.b-cdn.net"));
+        assert!(!app_hosts.contains(&"old.example.com"));
+
+        let dns_names: Vec<_> = mock.zones[0]["Records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("Name").and_then(Value::as_str))
+            .collect();
+        assert!(dns_names.contains(&"api"));
+        assert!(dns_names.contains(&"dyn"));
+        assert!(dns_names.contains(&"manual"));
+        assert!(!dns_names.contains(&"old"));
+
+        assert!(plan(&manifest, &mut mock).unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn skips_pullzone_pruning_in_integrated_mode_without_dns_zone_and_protects_worker_zone() {
+        let mut worker_manifest = test_manifest();
+        worker_manifest.manage_dns = false;
+        worker_manifest.provisioning = crate::deploy::manifest::ProvisioningConfig {
+            mode: ProvisioningMode::Worker,
+            worker_dns_zone_domain: Some("apps.example.com".to_owned()),
+            provision_public_key: Some("c".repeat(64)),
+        };
+        let mut mock = MockBunny::new();
+        apply_with_tls_delays(
+            &worker_manifest,
+            &mut mock,
+            None,
+            &[Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+        mock.pullzones[0]["Hostnames"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({
+                    "Value": "r1.apps.example.com",
+                    "IsSystemHostname": false,
+                    "IsManagedHostname": false,
+                    "HasCertificate": false,
+                    "ForceSSL": false
+                }),
+                json!({
+                    "Value": "stale.example.com",
+                    "IsSystemHostname": false,
+                    "IsManagedHostname": false,
+                    "HasCertificate": false,
+                    "ForceSSL": false
+                }),
+            ]);
+        apply_with_tls_delays(
+            &worker_manifest,
+            &mut mock,
+            None,
+            &[Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+        let worker_hosts: Vec<_> = mock.pullzones[0]["Hostnames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h.get("Value").and_then(Value::as_str))
+            .collect();
+        assert!(worker_hosts.contains(&"r1.apps.example.com"));
+        assert!(!worker_hosts.contains(&"stale.example.com"));
+
+        // Integrated mode with unavailable DNS zone skips Pull Zone hostname pruning.
+        let mut integrated_manifest = test_manifest();
+        integrated_manifest.provisioning = crate::deploy::manifest::ProvisioningConfig {
+            mode: ProvisioningMode::Integrated,
+            worker_dns_zone_domain: None,
+            provision_public_key: None,
+        };
+        let mut integrated_mock = MockBunny::new();
+        integrated_mock.apps.push(json!({
+            "id": "app-123",
+            "name": "carrothole-example-com",
+            "containerTemplates": [{
+                "id": "app-123-host",
+                "endpoints": [
+                    { "displayName": "application", "pullZoneId": "201" },
+                    { "displayName": "management", "pullZoneId": "202" }
+                ]
+            }]
+        }));
+        integrated_mock.pullzones.push(json!({
+            "Id": 201,
+            "Hostnames": [
+                { "Value": "app-201.b-cdn.net", "IsSystemHostname": true, "IsManagedHostname": false },
+                { "Value": "dyn-route.example.com", "IsSystemHostname": false, "IsManagedHostname": false, "HasCertificate": true }
+            ]
+        }));
+        integrated_mock.pullzones.push(json!({
+            "Id": 202,
+            "Hostnames": [
+                { "Value": "mgmt-202.b-cdn.net", "IsSystemHostname": true, "IsManagedHostname": false }
+            ]
+        }));
+        let p = plan(&integrated_manifest, &mut integrated_mock).unwrap();
+        assert!(!p.actions.iter().any(|a| a.action == "remove"));
     }
 }

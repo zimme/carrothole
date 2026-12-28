@@ -54,12 +54,12 @@ PLATFORM_ARTIFACTS = (
 SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-def _verify_build_metadata(build, commit, version, run_id, attempt, id_fields):
+def _verify_build_metadata(build, commit, version, run_id, artifact_attempt, id_fields):
     if (
         build["commit"] != commit
         or build["version"] != version
         or build["run_id"] != run_id
-        or build["run_attempt"] != attempt
+        or build["run_attempt"] != artifact_attempt
     ):
         raise ValueError("CI build metadata does not match the tagged commit and selected attempt")
     for field in id_fields:
@@ -96,6 +96,8 @@ def fetch_inputs(repository, repository_id, commit, version, destination=None, e
     run = max(eligible, key=lambda item: item["id"])
     run_id = run["id"]
     attempt = run["run_attempt"]
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        raise ValueError(f"Invalid CI run attempt {attempt} in CI run {run_id}")
 
     all_artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
     expected_run = {
@@ -107,6 +109,7 @@ def fetch_inputs(repository, repository_id, commit, version, destination=None, e
     }
 
     selected = {}
+    selected_attempts = {}
     connector_ids = {}
     extracted = []
 
@@ -117,21 +120,46 @@ def fetch_inputs(repository, repository_id, commit, version, destination=None, e
     with tempfile.TemporaryDirectory(dir=staging_parent) as staging_dir:
         staging = Path(staging_dir)
         for prefix, expected_files, meta_name, id_fields in PLATFORM_ARTIFACTS:
-            name = f"{prefix}-{commit}-{attempt}"
-            matches = [
-                artifact for artifact in all_artifacts
-                if artifact["name"] == name
-                and artifact["expired"] is False
-                and all(artifact["workflow_run"].get(key) == value for key, value in expected_run.items())
-            ]
-            if len(matches) != 1 or not SHA256.fullmatch(matches[0].get("digest") or ""):
-                raise ValueError(f"Expected one unexpired, digest-verified {name} in CI run {run_id}")
+            name_pattern = re.compile(rf"^{re.escape(prefix)}-{re.escape(commit)}-([1-9][0-9]*)$")
+            zero_name = f"{prefix}-{commit}-0"
+            candidates = {}
+            for artifact in all_artifacts:
+                if artifact["expired"] is not False:
+                    continue
+                if not all(artifact["workflow_run"].get(key) == value for key, value in expected_run.items()):
+                    continue
+                artifact_name = artifact.get("name") or ""
+                if artifact_name == zero_name:
+                    raise ValueError(f"Invalid attempt 0 artifact {artifact_name} in CI run {run_id}")
+                match = name_pattern.fullmatch(artifact_name)
+                if match is None:
+                    continue
+                artifact_attempt = int(match.group(1))
+                if artifact_attempt > attempt:
+                    raise ValueError(
+                        f"Expected one unexpired, digest-verified {prefix}-{commit}-1..{attempt} "
+                        f"in CI run {run_id}; found future attempt {artifact_attempt}"
+                    )
+                if not SHA256.fullmatch(artifact.get("digest") or ""):
+                    raise ValueError(
+                        f"Expected one unexpired, digest-verified {artifact_name} in CI run {run_id}"
+                    )
+                if artifact_attempt in candidates:
+                    raise ValueError(f"Duplicate unexpired {artifact_name} in CI run {run_id}")
+                candidates[artifact_attempt] = artifact
 
-            artifact = matches[0]
+            if not candidates:
+                raise ValueError(
+                    f"Expected one unexpired, digest-verified {prefix}-{commit}-1..{attempt} in CI run {run_id}"
+                )
+
+            artifact_attempt = max(candidates)
+            artifact = candidates[artifact_attempt]
             selection = {"id": str(artifact["id"]), "digest": artifact["digest"]}
             if expected is not None and expected.get(prefix) != selection:
                 raise ValueError("Selected CI artifact changed since release preflight")
             selected[prefix] = selection
+            selected_attempts[prefix] = artifact_attempt
 
             with tempfile.TemporaryFile() as archive:
                 subprocess.run(
@@ -147,7 +175,7 @@ def fetch_inputs(repository, repository_id, commit, version, destination=None, e
                     if sorted(bundle.namelist()) != sorted(expected_files):
                         raise ValueError("Unexpected CI artifact contents")
                     build = json.loads(bundle.read(meta_name))
-                    _verify_build_metadata(build, commit, version, run_id, attempt, id_fields)
+                    _verify_build_metadata(build, commit, version, run_id, artifact_attempt, id_fields)
                     if "connector_id" in id_fields:
                         connector_ids[prefix] = build["connector_id"]
                     if destination is not None:
@@ -176,7 +204,10 @@ def fetch_inputs(repository, repository_id, commit, version, destination=None, e
 
     print(
         f"Verified CI run {run_id} attempt {attempt}, "
-        + ", ".join(f"{k}={v['id']} ({v['digest']})" for k, v in selected.items())
+        + ", ".join(
+            f"{k}={v['id']}@attempt-{selected_attempts[k]} ({v['digest']})"
+            for k, v in selected.items()
+        )
     )
     return f"{run_id}/attempts/{attempt}", selected
 

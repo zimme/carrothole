@@ -61,6 +61,23 @@ for (const directory of ['.github/workflows/', 'templates/bunny-deployment/.gith
         assert.equal(workflow.jobs.deploy.environment, 'Bunny');
         assert.match(workflow.jobs.deploy.if, /github\.ref_type == 'branch' && github\.ref_name == github\.event\.repository\.default_branch/);
       }
+      if (directory === 'templates/bunny-deployment/.github/workflows/' && file === 'check.yml') {
+        const installStep = workflow.jobs.validate.steps.find((step) =>
+          step.run?.includes('scripts/install.sh'),
+        );
+        assert.ok(installStep);
+        const regexIdx = installStep.run.indexOf('^[0-9]+\\.[0-9]+\\.0(-rc\\.[1-9][0-9]*)?$');
+        const curlIdx = installStep.run.indexOf('curl -fsSL');
+        assert.ok(regexIdx >= 0 && regexIdx < curlIdx);
+      }
+      if (directory === 'templates/bunny-deployment/.github/workflows/' && file === 'check-updates.yml') {
+        const updateStep = workflow.jobs['check-updates'].steps.find((step) =>
+          step.run?.includes('release.json'),
+        );
+        assert.ok(updateStep);
+        assert.ok(updateStep.run.includes('.version == $latest'));
+        assert.ok(updateStep.run.includes('^sha256:[0-9a-f]{64}$'));
+      }
     });
   }
 }

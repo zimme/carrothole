@@ -2481,7 +2481,7 @@ fn a_version_one_database_upgrades_in_place() {
         .unwrap();
     }
     let mut store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(8));
+    assert_eq!(store.schema_version(), Ok(9));
     let (_, outcome) =
         OwnerAuthority::bootstrap(&mut store, owner_commitment(), rp(), NOW).unwrap();
     assert_eq!(outcome, Bootstrap::Created);
@@ -3269,7 +3269,9 @@ mod dashboard {
                 .any(|line| line == format!("x-carrothole-csrf: {csrf}"))
         );
         assert!(restored.contains("cache-control: no-store"));
-        assert_eq!(browser.send("DELETE", "session", None).await.0, 403);
+        let (del_status, _, del_err) = browser.send("DELETE", "session", None).await;
+        assert_eq!(del_status, 403);
+        assert_eq!(del_err["error"]["code"], "csrf");
         let (code, _, overview) = browser.send("GET", "overview", None).await;
         assert_eq!(code, 200);
         assert_eq!(overview["reservations"], json!([]));
@@ -4175,5 +4177,364 @@ fn web_grant_digest_matches_the_dashboard_vector() {
     assert_eq!(
         actual,
         "3df58701de22a3da48281a2fb66ed6ad95b3ad3a5759e44470b75074db08197f"
+    );
+}
+
+#[test]
+fn schema_v9_migrates_existing_credentials_and_keeps_identity_immutable() {
+    let dir = TempDir::new("v9-migration");
+    let path = dir.path().join("host.sqlite3");
+    let host = public(&hybrid_key(42));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let cred_id = vec![0xabu8; 24];
+    let cred_pk = vec![0xcdu8; 32];
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for migration in [
+            include_str!("../src/store/v1.sql"),
+            include_str!("../src/store/v2.sql"),
+            include_str!("../src/store/v3.sql"),
+            include_str!("../src/store/v4.sql"),
+            include_str!("../src/store/v5.sql"),
+            include_str!("../src/store/v6.sql"),
+            include_str!("../src/store/v7.sql"),
+            include_str!("../src/store/v8.sql"),
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        conn.execute(
+            "INSERT INTO host_identity (singleton, public_key) VALUES (1, ?1)",
+            [host.as_bytes().as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at)
+             VALUES (?1, -8, ?2, 3, 'active', 100)",
+            rusqlite::params![&cred_id, &cred_pk],
+        )
+        .unwrap();
+    }
+
+    let mut store = Store::open(&path, &host, BUSY).unwrap();
+    assert_eq!(store.schema_version(), Ok(9));
+    let (owner, _) = OwnerAuthority::bootstrap(&mut store, owner_commitment(), rp(), NOW).unwrap();
+    assert!(!owner.needs_first_passkey(&store).unwrap());
+
+    // Pre-v9 credential has NULL label and NULL aaguid, and identity columns stay immutable.
+    let mut dev = Authenticator::es256(91);
+    let _ = &mut dev;
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
+        .unwrap();
+    let (label, aaguid): (Option<String>, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT label, aaguid FROM owner_credentials WHERE id = ?1",
+            [&cred_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(label, None);
+    assert_eq!(aaguid, None);
+
+    // Label can be updated, while identity fields remain immutable.
+    conn.execute(
+        "UPDATE owner_credentials SET label = 'Legacy Key' WHERE id = ?1",
+        [&cred_id],
+    )
+    .unwrap();
+    let err = conn
+        .execute(
+            "UPDATE owner_credentials SET public_key = ?2 WHERE id = ?1",
+            rusqlite::params![&cred_id, vec![0xefu8; 32]],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("credential identity is immutable"), "{err}");
+}
+
+#[test]
+fn passkey_labels_aaguid_rename_and_bootstrap_status() {
+    use carrothole::owner::validate_passkey_label;
+
+    for bad in [
+        "",
+        "   ",
+        "\t",
+        "bad\nlabel",
+        "bad\rlabel",
+        "bad\x00label",
+        "bad\x7flabel",
+        "<script>alert(1)</script>",
+        "a>b",
+        &"x".repeat(65),
+    ] {
+        assert_eq!(
+            validate_passkey_label(bad),
+            Err(OwnerError::Malformed),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        validate_passkey_label("  Work MacBook Pro  ").unwrap(),
+        "Work MacBook Pro"
+    );
+    assert_eq!(validate_passkey_label(&"k".repeat(64)).unwrap().len(), 64);
+
+    let mut host = Host::new("labels-aaguid");
+    assert!(host.owner.needs_first_passkey(&host.state.store).unwrap());
+
+    let device = Authenticator::es256(5);
+    let options = host.recover(NOW);
+    let aaguid_bytes: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00,
+    ];
+    let mut auth_data = Sha256::digest(RP_ID).to_vec();
+    auth_data.push(UP | UV | AT);
+    auth_data.extend_from_slice(&0u32.to_be_bytes());
+    auth_data.extend_from_slice(&aaguid_bytes);
+    auth_data.extend_from_slice(&(device.id.len() as u16).to_be_bytes());
+    auth_data.extend_from_slice(&device.id);
+    auth_data.extend_from_slice(&device.cose_key());
+    let attestation = Attestation {
+        credential_id: device.id.clone(),
+        client_data_json: client_data(
+            &options.challenge,
+            &Shape {
+                kind: "webauthn.create",
+                flags: UP | UV | AT,
+                ..Shape::default()
+            },
+        ),
+        attestation_object: cbor_map(&[
+            (cbor_text("fmt"), cbor_text("none")),
+            (cbor_text("attStmt"), cbor_map(&[])),
+            (cbor_text("authData"), cbor_bytes(&auth_data)),
+        ]),
+    };
+
+    // Invalid label fails without consuming or registering the credential.
+    assert_eq!(
+        host.owner
+            .finish_registration_with_label(
+                &mut host.state.store,
+                None,
+                &options.ceremony,
+                &attestation,
+                Some("<invalid>"),
+                NOW,
+            )
+            .unwrap_err(),
+        OwnerError::Malformed
+    );
+
+    let view = host
+        .owner
+        .finish_registration_with_label(
+            &mut host.state.store,
+            None,
+            &options.ceremony,
+            &attestation,
+            Some("  YubiKey 5C  "),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(view.label.as_deref(), Some("YubiKey 5C"));
+    assert_eq!(
+        view.aaguid.as_deref(),
+        Some("11223344-5566-7788-99aa-bbccddeeff00")
+    );
+    assert!(!host.owner.needs_first_passkey(&host.state.store).unwrap());
+
+    let mut device = device;
+    let session = host.sign_in(&mut device, NOW).unwrap();
+    let read = host
+        .owner
+        .authenticate(
+            &mut host.state.store,
+            Some(&session.token.expose()),
+            NOW,
+            &mut host.ids,
+        )
+        .unwrap()
+        .session;
+    let list = host.owner.credentials(&host.state.store, &read).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].label.as_deref(), Some("YubiKey 5C"));
+    assert_eq!(
+        list[0].aaguid.as_deref(),
+        Some("11223344-5566-7788-99aa-bbccddeeff00")
+    );
+
+    let (_, rev_before) = host.owner.credential_set(&host.state.store).unwrap();
+    let write = host.write(&session, NOW).unwrap();
+    host.owner
+        .rename_passkey(
+            &mut host.state.store,
+            &write,
+            &device.id,
+            "Primary Laptop",
+            NOW + 1,
+        )
+        .unwrap();
+    let (_, rev_after) = host.owner.credential_set(&host.state.store).unwrap();
+    assert_eq!(rev_before, rev_after);
+
+    assert_eq!(
+        host.owner
+            .rename_passkey(&mut host.state.store, &write, &device.id, "<bad>", NOW + 2,)
+            .unwrap_err(),
+        OwnerError::Malformed
+    );
+    assert_eq!(
+        host.owner
+            .rename_passkey(
+                &mut host.state.store,
+                &write,
+                &[0x99; 24],
+                "Unknown",
+                NOW + 2,
+            )
+            .unwrap_err(),
+        OwnerError::UnknownCredential
+    );
+
+    let updated = host.owner.credentials(&host.state.store, &read).unwrap();
+    assert_eq!(updated[0].label.as_deref(), Some("Primary Laptop"));
+    let logs = host.owner.audit_log(&host.state.store, &read, 20).unwrap();
+    assert!(logs.iter().any(|e| e.event == "passkey-labeled"));
+
+    // Recovery revokes all passkeys, so needs_first_passkey becomes true again.
+    let _ = host.recover(NOW + 10);
+    assert!(host.owner.needs_first_passkey(&host.state.store).unwrap());
+    assert_eq!(
+        host.owner
+            .rename_passkey(
+                &mut host.state.store,
+                &write,
+                &device.id,
+                "Revoked Session",
+                NOW + 11,
+            )
+            .unwrap_err(),
+        OwnerError::NoSession
+    );
+}
+
+#[test]
+fn session_is_active_is_read_only_non_rotating_and_respects_expiry_and_revocation() {
+    let mut device = Authenticator::es256(7);
+    let (mut host, session) = Host::with_passkey("sse-non-rotate", &mut device);
+    let cookie = session.token.expose();
+
+    let (check, session_id) = host
+        .owner
+        .authenticate_read_id(&mut host.state.store, Some(&cookie), NOW, &mut host.ids)
+        .unwrap();
+    assert!(check.rotated.is_none());
+
+    // Past SESSION_ROTATE: session_is_active must NOT rotate token_hash or advance last_seen.
+    let past_rotate = NOW + SESSION_ROTATE + 30;
+    assert!(
+        host.owner
+            .session_is_active(&host.state.store, &session_id, past_rotate)
+            .unwrap()
+    );
+    // Original cookie still works and triggers rotation only when authenticate() runs.
+    let rotated_check = host
+        .owner
+        .authenticate(
+            &mut host.state.store,
+            Some(&cookie),
+            past_rotate,
+            &mut host.ids,
+        )
+        .unwrap();
+    let rotated_cookie = rotated_check.rotated.unwrap().expose();
+
+    // Idle expiry at last_seen + SESSION_IDLE (last_seen was updated to past_rotate).
+    assert!(
+        host.owner
+            .session_is_active(
+                &host.state.store,
+                &session_id,
+                past_rotate + SESSION_IDLE - 1
+            )
+            .unwrap()
+    );
+    assert!(
+        !host
+            .owner
+            .session_is_active(&host.state.store, &session_id, past_rotate + SESSION_IDLE)
+            .unwrap()
+    );
+    // Absolute expiry at NOW + SESSION_ABSOLUTE.
+    assert!(
+        !host
+            .owner
+            .session_is_active(&host.state.store, &session_id, NOW + SESSION_ABSOLUTE)
+            .unwrap()
+    );
+
+    // Revoking the credential immediately makes session_is_active false.
+    assert!(
+        host.owner
+            .session_is_active(&host.state.store, &session_id, past_rotate + 1)
+            .unwrap()
+    );
+    let _ = host.recover(past_rotate + 2);
+    assert!(
+        !host
+            .owner
+            .session_is_active(&host.state.store, &session_id, past_rotate + 2)
+            .unwrap()
+    );
+    assert_eq!(
+        host.owner
+            .authenticate(
+                &mut host.state.store,
+                Some(&rotated_cookie),
+                past_rotate + 2,
+                &mut host.ids,
+            )
+            .unwrap_err(),
+        OwnerError::NoSession
+    );
+
+    // Sign-out also ends session_is_active immediately.
+    let mut device2 = Authenticator::es256(8);
+    let (mut host2, session2) = Host::with_passkey("sse-signout", &mut device2);
+    let (_, sid2) = host2
+        .owner
+        .authenticate_read_id(
+            &mut host2.state.store,
+            Some(&session2.token.expose()),
+            NOW,
+            &mut host2.ids,
+        )
+        .unwrap();
+    assert!(
+        host2
+            .owner
+            .session_is_active(&host2.state.store, &sid2, NOW + 1)
+            .unwrap()
+    );
+    let write2 = host2.write(&session2, NOW + 1).unwrap();
+    host2
+        .owner
+        .sign_out(&mut host2.state.store, write2, NOW + 2)
+        .unwrap();
+    assert!(
+        !host2
+            .owner
+            .session_is_active(&host2.state.store, &sid2, NOW + 2)
+            .unwrap()
     );
 }

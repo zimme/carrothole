@@ -7,7 +7,7 @@ const source = await readFile(new URL('../../docs/rfcs/control.openapi.yaml', im
 
 test('management contract declares key owner operations and explicit status', () => {
   assert.match(source, /x-status: implemented/);
-  for (const operation of ['approveEnrollment', 'ownerOverview', 'createEnrollmentGrant', 'revokeGrant', 'confirmRouteRequest', 'denyRouteRequest']) {
+  for (const operation of ['approveEnrollment', 'ownerOverview', 'createEnrollmentGrant', 'revokeGrant', 'confirmRouteRequest', 'denyRouteRequest', 'stopRouteRequest', 'streamOwnerEvents', 'getOwnerMetrics', 'listOwnerActivity', 'getBootstrapStatus', 'labelOwnerPasskey']) {
     assert.match(source, new RegExp(`operationId: ${operation}\\b`));
   }
 });
@@ -19,10 +19,11 @@ const contract = document.toJS();
 test('owner operations require the appropriate cookies and write protections', () => {
   assert.deepEqual(contract.paths['/api/v1/owner/sign-in/resume'].post.security,
     [{ OwnerCookie: [], ResumeCookie: [] }]);
+  assert.deepEqual(contract.paths['/api/v1/owner/bootstrap-status'].get.security, []);
   for (const [path, methods] of Object.entries(contract.paths)) {
     if (!path.startsWith('/api/v1/owner/')) continue;
     const signIn = path.startsWith('/api/v1/owner/sign-in/');
-    const bootstrap = ['/api/v1/owner/passkeys/challenges', '/api/v1/owner/passkeys/options', '/api/v1/owner/passkeys/finish'].includes(path);
+    const bootstrap = ['/api/v1/owner/bootstrap-status', '/api/v1/owner/passkeys/challenges', '/api/v1/owner/passkeys/options', '/api/v1/owner/passkeys/finish'].includes(path);
     for (const [method, operation] of Object.entries(methods)) {
       if (!signIn && !bootstrap) assert.deepEqual(operation.security, [{ OwnerCookie: [] }], path);
       if (method === 'get') continue;

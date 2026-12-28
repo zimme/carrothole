@@ -1,12 +1,15 @@
-use super::{Activity, Output, internal};
+use super::{Activity, ActivityQuery, Output, internal};
 use crate::api::server::enrollment::{render, reply};
 use crate::{
-    identity::hex,
+    identity::{EnrollmentId, hex},
     owner::OwnerAuthority,
     policy::{GrantScope, Hostname},
+    session::PresenceSnapshot,
     store::Store,
+    transport::Transport,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub(super) fn render_grant(grant: &crate::policy::GrantView) -> Value {
     let scope = match &grant.spec.scope {
@@ -78,7 +81,7 @@ pub(super) fn render_route_request(request: &crate::policy::RouteRequestView) ->
     })
 }
 
-pub(super) fn render_suggestions(
+pub(in crate::api::server) fn render_suggestions(
     websocket_hosts: &std::collections::BTreeSet<String>,
     tcp: &crate::config::PortExposure,
     udp: &crate::config::PortExposure,
@@ -103,12 +106,36 @@ pub(super) fn render_suggestions(
     })
 }
 
+pub(crate) fn render_presence(presence: Option<&PresenceSnapshot>) -> Value {
+    match presence {
+        Some(snapshot) => {
+            let transport = match snapshot.transport {
+                Transport::Quic => "quic",
+                Transport::Wss => "wss",
+            };
+            json!({
+                "online": true,
+                "transport": transport,
+                "connectedAt": snapshot.connected_at,
+                "lastSeenAt": snapshot.last_seen_at,
+            })
+        }
+        None => json!({
+            "online": false,
+            "transport": null,
+            "connectedAt": null,
+            "lastSeenAt": null,
+        }),
+    }
+}
+
 /// Reservations are durable state. A ready row alone never proves live dispatch.
 // Count only live permissions and actionable requests in the authenticated
 // enrollment snapshot. Never include a destination or grant terms in this list.
-pub(super) fn device_summaries(
+pub(in crate::api::server) fn device_summaries(
     store: &Store,
     items: &[crate::store::EnrollmentView],
+    presence: &HashMap<EnrollmentId, PresenceSnapshot>,
     now: u64,
 ) -> Option<Vec<Value>> {
     let now = i64::try_from(now).ok()?;
@@ -134,6 +161,7 @@ pub(super) fn device_summaries(
             .iter()
             .map(|item| {
                 let mut view = render(item);
+                view["presence"] = render_presence(presence.get(&item.id));
                 if item.status == crate::store::EnrollmentStatus::Active {
                     let (grants, pending) =
                         counts.get(item.id.as_bytes()).copied().unwrap_or_default();
@@ -146,17 +174,15 @@ pub(super) fn device_summaries(
     )
 }
 
-pub(super) fn overview(
+pub(crate) fn overview_value(
     store: &Store,
     authority: &OwnerAuthority,
     session: &crate::owner::ReadSession,
     activity: &Activity,
     registry: &crate::api::server::application::Registry,
     now: u64,
-) -> Output {
-    let Ok(audit) = authority.audit_log(store, session, 20) else {
-        return internal();
-    };
+) -> Option<Value> {
+    let audit = authority.audit_log(store, session, 20).ok()?;
     let events: Vec<_> = audit
         .into_iter()
         .map(|record| {
@@ -165,42 +191,169 @@ pub(super) fn overview(
             })
         })
         .collect();
-    let Ok(mut statement) = store.reader().prepare(
-        "SELECT rr.protocol, rr.hostname, rr.public_port, rr.persistent, rr.state,
-                rr.request, rr.session_generation, rr.lease_expires_at, e.label
+    let mut statement = store
+        .reader()
+        .prepare(
+            "SELECT rr.protocol, rr.hostname, rr.public_port, rr.persistent, rr.state,
+                rr.request, rr.session_generation, rr.lease_expires_at, e.label,
+                req.digest, e.revision, req.status
          FROM route_reservations rr
          JOIN route_requests req ON req.id = rr.request
          JOIN enrollments e ON e.id = req.enrollment
          ORDER BY rr.persistent DESC, rr.request LIMIT 101",
-    ) else {
-        return internal();
-    };
-    let Ok(rows)=statement.query_map([],|row|{
-        let protocol:String=row.get(0)?;
-        let hostname:Option<String>=row.get(1)?;
-        let port:Option<u16>=row.get(2)?;
-        let persistent:bool=row.get(3)?;
-        let state:String=row.get(4)?;
-        let request = crate::policy::RequestId::from_bytes(row.get(5)?);
-        let expiry = row.get::<_, Option<i64>>(7)?.and_then(|n| u64::try_from(n).ok());
-        let generation = row.get::<_, Option<i64>>(6)?.and_then(|n| u64::try_from(n).ok());
-        let device:String=row.get(8)?;
-        let serving = state == "ready" && (persistent || expiry.is_some_and(|until| now < until))
-            && activity.serving(request, generation, now);
-        let (state,serving) = match hostname.as_deref().filter(|_|serving).and_then(|name|registry.publication(name)) {
-            Some(crate::client::commands::Publication::Pending)=>("provisioning",false),
-            Some(crate::client::commands::Publication::Blocked)=>("failed",false),
-            None=>(state.as_str(),serving),
-        };
-        Ok(json!({"protocol":protocol,"hostname":hostname,"port":port,"persistent":persistent,"state":state,"serving":serving,"device":device}))
-    }) else {return internal()};
-    let Ok(mut items) = rows.collect::<Result<Vec<_>, _>>() else {
-        return internal();
-    };
+        )
+        .ok()?;
+    let rows = statement
+        .query_map([], |row| {
+            let protocol: String = row.get(0)?;
+            let hostname: Option<String> = row.get(1)?;
+            let port: Option<u16> = row.get(2)?;
+            let persistent: bool = row.get(3)?;
+            let raw_state: String = row.get(4)?;
+            let request = crate::policy::RequestId::from_bytes(row.get(5)?);
+            let generation = row
+                .get::<_, Option<i64>>(6)?
+                .and_then(|n| u64::try_from(n).ok());
+            let expiry = row
+                .get::<_, Option<i64>>(7)?
+                .and_then(|n| u64::try_from(n).ok());
+            let device: String = row.get(8)?;
+            let digest: [u8; 32] = row.get(9)?;
+            let revision = u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0);
+            let req_status: String = row.get(11)?;
+            let stoppable =
+                (req_status == "awaiting" || req_status == "approved") && raw_state != "retiring";
+            let serving = raw_state == "ready"
+                && (persistent || expiry.is_some_and(|until| now < until))
+                && activity.serving(request, generation, now);
+            let (state, serving) = match hostname
+                .as_deref()
+                .filter(|_| serving)
+                .and_then(|name| registry.publication(name))
+            {
+                Some(crate::client::commands::Publication::Pending) => ("provisioning", false),
+                Some(crate::client::commands::Publication::Blocked) => ("failed", false),
+                None => (raw_state.as_str(), serving),
+            };
+            Ok(json!({
+                "requestId": request.to_string(),
+                "digest": hex(&digest),
+                "revision": revision,
+                "status": req_status,
+                "stoppable": stoppable,
+                "protocol": protocol,
+                "hostname": hostname,
+                "port": port,
+                "persistent": persistent,
+                "state": state,
+                "serving": serving,
+                "device": device,
+            }))
+        })
+        .ok()?;
+    let mut items = rows.collect::<Result<Vec<_>, _>>().ok()?;
     let truncated = items.len() > 100;
     items.truncate(100);
-    reply(
-        200,
-        json!({"reservations":items,"truncated":truncated,"events":events}),
-    )
+    Some(json!({"reservations":items,"truncated":truncated,"events":events}))
+}
+
+pub(super) fn overview(
+    store: &Store,
+    authority: &OwnerAuthority,
+    session: &crate::owner::ReadSession,
+    activity: &Activity,
+    registry: &crate::api::server::application::Registry,
+    now: u64,
+) -> Output {
+    match overview_value(store, authority, session, activity, registry, now) {
+        Some(body) => reply(200, body),
+        None => internal(),
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('%');
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+pub(super) fn activity_page(store: &Store, query: &ActivityQuery) -> Option<Value> {
+    let mut clauses: Vec<&'static str> = Vec::new();
+    let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(actor) = &query.actor {
+        clauses.push("actor = ?");
+        params_vec.push(rusqlite::types::Value::Text(actor.clone()));
+    }
+    if let Some(q) = &query.q {
+        let pattern = escape_like(q);
+        clauses.push(
+            "(event LIKE ? ESCAPE '\\' OR ('enr_' || lower(hex(enrollment))) LIKE ? ESCAPE '\\')",
+        );
+        params_vec.push(rusqlite::types::Value::Text(pattern.clone()));
+        params_vec.push(rusqlite::types::Value::Text(pattern));
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let count_sql = format!("SELECT COUNT(*) FROM policy_audit{where_sql}");
+    let total: i64 = store
+        .reader()
+        .query_row(
+            &count_sql,
+            rusqlite::params_from_iter(params_vec.iter()),
+            |r| r.get(0),
+        )
+        .ok()?;
+    let total = u64::try_from(total).ok()?;
+
+    let list_sql = format!(
+        "SELECT at, event, actor, enrollment, subject, revision
+         FROM policy_audit{where_sql}
+         ORDER BY seq DESC LIMIT ? OFFSET ?"
+    );
+    params_vec.push(rusqlite::types::Value::Integer(
+        i64::try_from(query.limit).ok()?,
+    ));
+    params_vec.push(rusqlite::types::Value::Integer(
+        i64::try_from(query.offset).ok()?,
+    ));
+    let mut statement = store.reader().prepare(&list_sql).ok()?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(params_vec.iter()))
+        .ok()?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        let at = u64::try_from(row.get::<_, i64>(0).ok()?).ok()?;
+        let event: String = row.get(1).ok()?;
+        let actor: String = row.get(2).ok()?;
+        let enrollment = EnrollmentId(row.get::<_, [u8; 16]>(3).ok()?);
+        let subject = row
+            .get::<_, Option<[u8; 32]>>(4)
+            .ok()?
+            .map(|bytes| hex(&bytes));
+        let revision = u64::try_from(row.get::<_, i64>(5).ok()?).ok()?;
+        items.push(json!({
+            "at": at,
+            "event": event,
+            "actor": actor,
+            "enrollmentId": enrollment.to_string(),
+            "subject": subject,
+            "revision": revision,
+        }));
+    }
+    Some(json!({
+        "items": items,
+        "total": total,
+        "limit": query.limit,
+        "offset": query.offset,
+    }))
 }

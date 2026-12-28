@@ -36,6 +36,7 @@ pub(crate) use service::credential_digest;
 pub use service::{
     AUDIT_RETENTION, AuditRecord, Bootstrap, CHALLENGE_LIFETIME, CredentialView,
     MAX_AUDIT_FAILURES, MAX_UNBOUND_CHALLENGES, NewSession, OwnerAuthority, SessionCheck,
+    validate_passkey_label,
 };
 pub use session::{
     CsrfToken, ReadSession, SESSION_ABSOLUTE, SESSION_COOKIE, SESSION_IDLE, SESSION_ROTATE,

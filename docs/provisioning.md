@@ -29,9 +29,9 @@ wildcard, child zone, shell, Bunny CLI, or second deployment is needed.
    Supply **exactly one** credential privately. Prefer `CARROTHOLE_PROVISION_API_KEY_FILE`
    pointing to an absolute, owner-only `0600` regular file readable by UID 65532.
    Alternatively set `CARROTHOLE_PROVISION_API_KEY` through private runtime
-   configuration (anyone with access to container settings or Terraform state may read an
+   configuration (anyone with access to container settings may read an
    env value). Leave `CARROTHOLE_PROVISION_PUBLIC_KEY` unset. Never put the key in a
-   tracked file, agent input, CLI argument, Terraform variable, or log.
+   tracked file, agent input, CLI argument, deployment manifest, or log.
 4. Approve the trusted HTTP zone for the device in **Devices** (existing approvals keep
    their previous terms). With the connector running, request a subdomain:
 
@@ -112,7 +112,7 @@ Released.
 ### Provider and deployment status
 
 The deployment template's worker key is scoped to one dedicated DNS zone and the
-application Pull Zone, separate from the host and Terraform workflow (those scopes still
+application Pull Zone, separate from the host and GitOps deployment workflow (those scopes still
 grant broad writes within the selected zone and Pull Zone; review residual authority
 before assigning a key). The [adapter tests](../tests/bunny_provider.rs) use a fake CLI;
 validate ownership, public probes, and certificate issuance on isolated infrastructure

@@ -57,6 +57,8 @@ pub enum OwnerAction {
     ConfirmRequest,
     /// Deny one exact pending route request (A04).
     DenyRequest,
+    /// Stop one open (awaiting or approved) route request (A04).
+    StopRoute,
     RegisterPasskey,
     RemovePasskey,
     /// Offline-key recovery: revoke all passkeys and sessions.
@@ -64,12 +66,13 @@ pub enum OwnerAction {
 }
 
 impl OwnerAction {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ApproveEnrollment,
         Self::RevokeEnrollment,
         Self::ChangeGrant,
         Self::ConfirmRequest,
         Self::DenyRequest,
+        Self::StopRoute,
         Self::RegisterPasskey,
         Self::RemovePasskey,
         Self::RecoverAccess,
@@ -82,6 +85,7 @@ impl OwnerAction {
             Self::ChangeGrant => "grant.change",
             Self::ConfirmRequest => "request.confirm",
             Self::DenyRequest => "request.deny",
+            Self::StopRoute => "route.stop",
             Self::RegisterPasskey => "passkey.register",
             Self::RemovePasskey => "passkey.remove",
             Self::RecoverAccess => "access.recover",

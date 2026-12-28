@@ -89,6 +89,8 @@ pub struct HostManifest {
     pub channel: ReleaseChannel,
     #[serde(default)]
     pub application_hostnames: Vec<String>,
+    #[serde(default)]
+    pub websocket_hosts: Vec<String>,
     #[serde(default = "default_true")]
     pub manage_dns: bool,
     #[serde(default = "default_volume_size")]
@@ -180,6 +182,7 @@ impl HostManifest {
         let mgmt = self.management_hostname();
         let mut seen = BTreeSet::new();
         seen.insert(mgmt.clone());
+        let mut app_hosts = BTreeSet::new();
         for host in &self.application_hostnames {
             if !is_fqdn(host) {
                 return Err(format!(
@@ -198,6 +201,34 @@ impl HostManifest {
                 return Err(format!(
                     "application hostname '{host}' must be within '{}' when manage_dns is true",
                     self.domain
+                ));
+            }
+            app_hosts.insert(host.clone());
+        }
+
+        if self.websocket_hosts.len() > 128 {
+            return Err("websocket_hosts must contain at most 128 entries".to_owned());
+        }
+        let mut seen_ws = BTreeSet::new();
+        for host in &self.websocket_hosts {
+            if !is_fqdn(host) {
+                return Err(format!(
+                    "websocket_hosts entry '{host}' must be an exact lowercase DNS FQDN (no wildcards)"
+                ));
+            }
+            if host == &mgmt {
+                return Err(format!(
+                    "websocket_hosts entry '{host}' must not equal management hostname '{mgmt}'"
+                ));
+            }
+            if !seen_ws.insert(host.clone()) {
+                return Err(format!(
+                    "websocket_hosts must not contain duplicate entry '{host}'"
+                ));
+            }
+            if !app_hosts.contains(host) {
+                return Err(format!(
+                    "websocket_hosts entry '{host}' must be declared in application_hostnames"
                 ));
             }
         }
@@ -470,6 +501,7 @@ mod tests {
             owner_public_key: "b".repeat(64),
             channel: ReleaseChannel::Stable,
             application_hostnames: vec!["api.example.com".to_owned()],
+            websocket_hosts: Vec::new(),
             manage_dns: true,
             volume_size_gb: 1,
             application_name: None,
@@ -539,5 +571,39 @@ mod tests {
             "b".repeat(64)
         );
         assert!(HostManifest::parse_and_validate(&extra).is_err());
+    }
+
+    #[test]
+    fn validates_websocket_hosts_invariants() {
+        let mut valid = sample();
+        valid.websocket_hosts = vec!["api.example.com".to_owned()];
+        assert!(valid.validate().is_ok());
+
+        let mut undeclared = sample();
+        undeclared.websocket_hosts = vec!["ws.example.com".to_owned()];
+        assert!(undeclared.validate().is_err());
+
+        let mut mgmt = sample();
+        mgmt.websocket_hosts = vec!["carrothole.example.com".to_owned()];
+        assert!(mgmt.validate().is_err());
+
+        let mut duplicate = sample();
+        duplicate.websocket_hosts =
+            vec!["api.example.com".to_owned(), "api.example.com".to_owned()];
+        assert!(duplicate.validate().is_err());
+
+        let mut invalid_fqdn = sample();
+        invalid_fqdn.websocket_hosts = vec!["API.example.com".to_owned()];
+        assert!(invalid_fqdn.validate().is_err());
+
+        let mut too_many = sample();
+        too_many.application_hostnames = (0..129).map(|i| format!("h{i}.example.com")).collect();
+        too_many.websocket_hosts = too_many.application_hostnames.clone();
+        assert!(too_many.validate().is_err());
+
+        let mut max_allowed = sample();
+        max_allowed.application_hostnames = (0..128).map(|i| format!("h{i}.example.com")).collect();
+        max_allowed.websocket_hosts = max_allowed.application_hostnames.clone();
+        assert!(max_allowed.validate().is_ok());
     }
 }

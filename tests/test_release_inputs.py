@@ -88,26 +88,40 @@ class ReleaseInputsTest(unittest.TestCase):
                 },
             }
 
-    def fetch(self, corrupt_prefix=None, expected=None, extract=True):
+    def _package_artifact(self, artifact, prefix, build, files):
+        meta_name = dict((p, m) for p, _, m, _ in release.PLATFORM_ARTIFACTS)[prefix]
+        bundle_files = dict(files)
+        bundle_files[meta_name] = json.dumps(build)
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            for name, payload in bundle_files.items():
+                archive.writestr(name, payload)
+        payload = data.getvalue()
+        artifact.setdefault("digest", "sha256:" + hashlib.sha256(payload).hexdigest())
+        return payload
+
+    def fetch(self, corrupt_prefix=None, expected=None, extract=True, extra_artifacts=()):
         payloads = {}
-        for prefix, _, meta_name, _ in release.PLATFORM_ARTIFACTS:
+        all_artifacts = []
+        for prefix, _, _, _ in release.PLATFORM_ARTIFACTS:
             if prefix not in self.artifacts:
                 continue
-            self.files[prefix][meta_name] = json.dumps(self.builds[prefix])
-            data = io.BytesIO()
-            with zipfile.ZipFile(data, "w") as archive:
-                for name, payload in self.files[prefix].items():
-                    archive.writestr(name, payload)
-            payload = data.getvalue()
-            payloads[self.artifacts[prefix]["id"]] = payload
-            self.artifacts[prefix].setdefault("digest", "sha256:" + hashlib.sha256(payload).hexdigest())
+            artifact = self.artifacts[prefix]
+            payloads[artifact["id"]] = self._package_artifact(
+                artifact, prefix, self.builds[prefix], self.files[prefix]
+            )
+            all_artifacts.append(artifact)
+
+        for prefix, artifact, build, files in extra_artifacts:
+            payloads[artifact["id"]] = self._package_artifact(artifact, prefix, build, files)
+            all_artifacts.append(artifact)
 
         def list_api(command):
             path = command[-1]
             if path.startswith("repos/owner/repo/actions/workflows/ci.yml/runs?"):
                 return json.dumps([{"workflow_runs": self.runs}])
             self.assertTrue(path.startswith(f"repos/owner/repo/actions/runs/{RUN_ID}/artifacts?"))
-            return json.dumps([{"artifacts": list(self.artifacts.values())}])
+            return json.dumps([{"artifacts": all_artifacts}])
 
         def download(command, *, stdout, check):
             self.assertTrue(check)
@@ -173,9 +187,81 @@ class ReleaseInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected one unexpired"):
             self.fetch()
         self.artifacts["release-inputs"]["expired"] = False
-        self.run["run_attempt"] += 1
+        self.run["run_attempt"] = 1
         with self.assertRaisesRegex(ValueError, "Expected one unexpired"):
             self.fetch()
+
+    def test_accepts_mixed_attempts_and_prefers_highest_valid_attempt(self):
+        # Simulate a rerun (run_attempt = 2) where release-inputs and linux-arm64
+        # succeeded on attempt 1, darwin-arm64 has both attempt 1 and attempt 2
+        # (preferring attempt 2), and windows-amd64 succeeded on attempt 2.
+        for prefix in ("release-inputs", "release-cli-linux-arm64"):
+            self.artifacts[prefix]["name"] = f"{prefix}-{COMMIT}-1"
+            self.builds[prefix]["run_attempt"] = 1
+
+        darwin_attempt_1_artifact = {
+            **self.artifacts["release-cli-darwin-arm64"],
+            "id": 901,
+            "name": f"release-cli-darwin-arm64-{COMMIT}-1",
+        }
+        darwin_attempt_1_build = {
+            **self.builds["release-cli-darwin-arm64"],
+            "run_attempt": 1,
+        }
+        ci_run, selected = self.fetch(
+            extra_artifacts=[
+                (
+                    "release-cli-darwin-arm64",
+                    darwin_attempt_1_artifact,
+                    darwin_attempt_1_build,
+                    self.files["release-cli-darwin-arm64"],
+                )
+            ]
+        )
+        self.assertEqual(ci_run, f"{RUN_ID}/attempts/2")
+        self.assertEqual(
+            selected["release-cli-darwin-arm64"]["id"],
+            str(self.artifacts["release-cli-darwin-arm64"]["id"]),
+        )
+        self.assertEqual(
+            selected["release-inputs"]["id"],
+            str(self.artifacts["release-inputs"]["id"]),
+        )
+
+    def test_rejects_attempt_zero_artifact(self):
+        self.artifacts["release-cli-windows-amd64"]["name"] = f"release-cli-windows-amd64-{COMMIT}-0"
+        self.builds["release-cli-windows-amd64"]["run_attempt"] = 0
+        with self.assertRaisesRegex(ValueError, "Invalid attempt 0"):
+            self.fetch()
+
+    def test_rejects_artifact_above_run_attempt(self):
+        self.artifacts["release-cli-windows-amd64"]["name"] = f"release-cli-windows-amd64-{COMMIT}-3"
+        self.builds["release-cli-windows-amd64"]["run_attempt"] = 3
+        with self.assertRaisesRegex(ValueError, "future attempt 3"):
+            self.fetch()
+
+    def test_rejects_mismatched_build_run_attempt(self):
+        self.artifacts["release-inputs"]["name"] = f"release-inputs-{COMMIT}-1"
+        # build["run_attempt"] is still 2 while artifact name is -1
+        with self.assertRaisesRegex(ValueError, "CI build metadata"):
+            self.fetch()
+
+    def test_rejects_duplicate_prefix_and_attempt(self):
+        dup_artifact = {
+            **self.artifacts["release-cli-darwin-arm64"],
+            "id": 999,
+        }
+        with self.assertRaisesRegex(ValueError, "Duplicate unexpired"):
+            self.fetch(
+                extra_artifacts=[
+                    (
+                        "release-cli-darwin-arm64",
+                        dup_artifact,
+                        self.builds["release-cli-darwin-arm64"],
+                        self.files["release-cli-darwin-arm64"],
+                    )
+                ]
+            )
 
     def test_rejects_corrupted_zip(self):
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):

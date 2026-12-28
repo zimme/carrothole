@@ -19,8 +19,8 @@ use std::{
     num::NonZeroU16,
     pin::Pin,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -34,12 +34,16 @@ use tokio::{
 const REPLACE_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
-pub(super) struct Registry(Mutex<HashMap<String, Weak<Lease>>>);
+pub(super) struct Registry {
+    routes: Mutex<HashMap<String, Weak<Lease>>>,
+    site: OnceLock<Weak<super::Management>>,
+}
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait HttpSessionRuntime: Send + Sync {
     fn current<'a>(&'a self, auth: &'a Authorization) -> BoxFuture<'a, bool>;
     fn open<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn ReliableStream>, StreamError>>;
+    fn site(&self) -> &Arc<super::Management>;
 }
 
 impl<S: ReliableSession + 'static> HttpSessionRuntime for Runtime<S> {
@@ -54,6 +58,10 @@ impl<S: ReliableSession + 'static> HttpSessionRuntime for Runtime<S> {
                 .await
                 .map(|stream| Box::new(stream) as Box<dyn ReliableStream>)
         })
+    }
+
+    fn site(&self) -> &Arc<super::Management> {
+        &self.site
     }
 }
 
@@ -109,9 +117,15 @@ impl Drop for InFlightGuard {
         }
     }
 }
+struct BodyTelemetry {
+    site: Arc<super::Management>,
+    target: (RequestId, crate::identity::EnrollmentId),
+}
 struct GuardedBody {
     body: http_bridge::ProxyBody,
     _guard: InFlightGuard,
+    telemetry: BodyTelemetry,
+    _active: super::metrics::HttpActiveGuard,
 }
 impl hyper::body::Body for GuardedBody {
     type Data = bytes::Bytes;
@@ -121,7 +135,17 @@ impl hyper::body::Body for GuardedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let result = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = result
+            && let Some(data) = frame.data_ref()
+        {
+            self.telemetry.site.metrics.record_http_bytes_out(
+                Some(self.telemetry.target),
+                data.len() as u64,
+                super::metrics::unix_now(),
+            );
+        }
+        result
     }
 
     fn is_end_stream(&self) -> bool {
@@ -135,7 +159,7 @@ impl hyper::body::Body for GuardedBody {
 struct Registration(Arc<Lease>, Arc<super::Management>, String);
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.1.application.0.lock()
+        if let Ok(mut map) = self.1.application.routes.lock()
             && map
                 .get(&self.2)
                 .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&self.0)))
@@ -198,7 +222,8 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                     drained: Notify::new(),
                 });
                 {
-                    let mut map = site.application.0.lock().ok()?;
+                    let _ = site.application.site.set(Arc::downgrade(&site));
+                    let mut map = site.application.routes.lock().ok()?;
                     if map.contains_key(&hostname) || !h.is_current() {
                         return None;
                     }
@@ -322,7 +347,8 @@ impl<S: ReliableSession + 'static> Runtime<S> {
             .check(move |store, h, now| {
                 let site = runtime.site.clone();
                 {
-                    let map = site.application.0.lock().ok()?;
+                    let _ = site.application.site.set(Arc::downgrade(&site));
+                    let map = site.application.routes.lock().ok()?;
                     let current_owner = map
                         .get(&hostname)
                         .and_then(Weak::upgrade)
@@ -364,7 +390,7 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                     drained: Notify::new(),
                 });
                 {
-                    let mut map = site.application.0.lock().ok()?;
+                    let mut map = site.application.routes.lock().ok()?;
                     map.insert(hostname.clone(), Arc::downgrade(&lease));
                 }
                 Some((Registration(lease, site, hostname), seconds))
@@ -391,6 +417,8 @@ impl<S: ReliableSession + 'static> Runtime<S> {
         let (drain_tx, drain_rx) = oneshot::channel::<CancelToken>();
         let (deadline, expires) = watch::channel(started + Duration::from_secs(seconds));
         let trigger = Arc::new(trigger);
+        self.site.metrics.register_cancel(*auth.request(), &trigger);
+        self.site.metrics.notify_event();
         let task_trigger = trigger.clone();
         let activity = self
             .site
@@ -427,7 +455,9 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                 }
             }
             task_trigger.cancel(crate::transport::CloseReason::RouteGone);
+            let site = registration.1.clone();
             drop(registration);
+            site.metrics.notify_event();
         });
         routes.install_drainable(auth, trigger, deadline, drain_tx, task);
     }
@@ -443,7 +473,11 @@ fn viewer_route(
 
 impl Registry {
     pub(super) fn publication(&self, name: &str) -> Option<Publication> {
-        let lease = self.0.lock().ok().and_then(|map| map.get(name)?.upgrade());
+        let lease = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|map| map.get(name)?.upgrade());
         match lease {
             Some(lease) => lease.gate.status(),
             None => Some(Publication::Blocked),
@@ -451,7 +485,7 @@ impl Registry {
     }
     pub(super) fn publish(&self, intent: &crate::provision::Intent, result: Option<Publication>) {
         if let Some(lease) = self
-            .0
+            .routes
             .lock()
             .ok()
             .and_then(|map| map.get(&intent.hostname)?.upgrade())
@@ -465,7 +499,7 @@ impl Registry {
         name: &str,
         websocket_hosts: &BTreeSet<String>,
     ) -> Option<(Arc<Lease>, HttpRoute, InFlightGuard)> {
-        let lease = self.0.lock().ok()?.get(name)?.upgrade()?;
+        let lease = self.routes.lock().ok()?.get(name)?.upgrade()?;
         lease.gate.status().is_none().then_some(())?;
         let route = viewer_route(name, lease.dynamic_http, websocket_hosts)?;
         let guard = lease.enter_in_flight();
@@ -484,7 +518,7 @@ impl Registry {
             }
             drop(guard);
             let replaced = self
-                .0
+                .routes
                 .lock()
                 .ok()
                 .and_then(|map| map.get(name)?.upgrade())
@@ -501,7 +535,7 @@ impl Registry {
         name: &str,
         previous: &Arc<Lease>,
     ) -> Option<(Arc<Lease>, InFlightGuard)> {
-        let next = self.0.lock().ok()?.get(name)?.upgrade()?;
+        let next = self.routes.lock().ok()?.get(name)?.upgrade()?;
         if Arc::ptr_eq(&next, previous) || next.gate.status().is_some() {
             return None;
         }
@@ -511,9 +545,11 @@ impl Registry {
 
     pub(super) async fn serve(
         &self,
-        req: http::Request<hyper::body::Incoming>,
+        mut req: http::Request<hyper::body::Incoming>,
         websocket_hosts: &BTreeSet<String>,
     ) -> http::Response<http_bridge::ProxyBody> {
+        let started = Instant::now();
+        let fallback_site = self.site.get().and_then(Weak::upgrade);
         let Some(name) = req
             .headers()
             .get(http::header::HOST)
@@ -521,11 +557,37 @@ impl Registry {
             .and_then(|raw| http_bridge::exact_public_host(raw).ok())
             .map(str::to_ascii_lowercase)
         else {
+            if let Some(site) = fallback_site {
+                let ttfb_us = started.elapsed().as_micros() as u64;
+                site.metrics.record_http_response(
+                    None,
+                    404,
+                    ttfb_us,
+                    0,
+                    super::metrics::unix_now(),
+                );
+            }
             return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
         };
         let Some((lease, route, guard)) = self.resolve_live(&name, websocket_hosts).await else {
+            if let Some(site) = fallback_site {
+                let ttfb_us = started.elapsed().as_micros() as u64;
+                site.metrics.record_http_response(
+                    None,
+                    404,
+                    ttfb_us,
+                    0,
+                    super::metrics::unix_now(),
+                );
+            }
             return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
         };
+        let site = lease.runtime.site().clone();
+        let target = (*lease.auth.request(), *lease.auth.enrollment());
+        let active_guard = site.metrics.enter_http(Some(target));
+        let bytes_in_counter = Arc::new(AtomicU64::new(0));
+        req.extensions_mut()
+            .insert(http_bridge::RequestBytesIn(bytes_in_counter.clone()));
         let mut cancel = lease.cancel.clone();
         let active = Arc::new(Mutex::new((lease, guard)));
         let for_stream = active.clone();
@@ -603,6 +665,13 @@ impl Registry {
         )
         .await;
         let final_lease = active.lock().ok().map(|slot| slot.0.clone());
+        let final_target = final_lease
+            .as_ref()
+            .map(|l| (*l.auth.request(), *l.auth.enrollment()))
+            .unwrap_or(target);
+        let bytes_in = bytes_in_counter.load(Ordering::Relaxed);
+        let ttfb_us = started.elapsed().as_micros() as u64;
+        let now = super::metrics::unix_now();
         // An authorization loss during stream open is a retired route. Preserve
         // genuine upstream failures while the exact route remains authorized.
         if response.status() == http::StatusCode::BAD_GATEWAY {
@@ -613,9 +682,19 @@ impl Registry {
                 None => true,
             };
             if lost {
+                site.metrics
+                    .record_http_response(Some(final_target), 404, ttfb_us, bytes_in, now);
+                drop(active_guard);
                 return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
             }
         }
+        site.metrics.record_http_response(
+            Some(final_target),
+            response.status().as_u16(),
+            ttfb_us,
+            bytes_in,
+            now,
+        );
         response.headers_mut().insert(
             http::header::CACHE_CONTROL,
             http::HeaderValue::from_static("no-store"),
@@ -627,6 +706,11 @@ impl Registry {
                 GuardedBody {
                     body,
                     _guard: guard,
+                    telemetry: BodyTelemetry {
+                        site,
+                        target: final_target,
+                    },
+                    _active: active_guard,
                 }
                 .boxed_unsync()
             });
@@ -652,7 +736,7 @@ pub(super) async fn retire_disconnected(site: &Arc<super::Management>) -> io::Re
         retire(&mut store, now, |binding| match binding {
             PublicBinding::Http(host) => site
                 .application
-                .0
+                .routes
                 .lock()
                 .is_ok_and(|map| !map.contains_key(host.as_str())),
             PublicBinding::Udp(port) => site

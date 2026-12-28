@@ -22,6 +22,10 @@ const OWNER_FINISH: BudgetConfig = BudgetConfig {
     limit: 10,
     capacity: 2048,
 };
+const OWNER_RESUME: BudgetConfig = BudgetConfig {
+    limit: 30,
+    capacity: 2048,
+};
 const DEVICE_AUTH_FAILURE: BudgetConfig = BudgetConfig {
     limit: 20,
     capacity: 4096,
@@ -34,6 +38,7 @@ pub enum Purpose {
     Enrollment,
     OwnerCeremonyStart,
     OwnerCeremonyFinish,
+    OwnerSessionResume,
     FailedDeviceAuthentication,
 }
 
@@ -55,6 +60,7 @@ impl Purpose {
             Self::Enrollment => ENROLLMENT,
             Self::OwnerCeremonyStart => OWNER_START,
             Self::OwnerCeremonyFinish => OWNER_FINISH,
+            Self::OwnerSessionResume => OWNER_RESUME,
             Self::FailedDeviceAuthentication => DEVICE_AUTH_FAILURE,
         }
     }
@@ -71,7 +77,7 @@ struct Window {
 /// to reject another peer, and is cleared at most once per minute.
 #[derive(Default)]
 pub struct PreAuthLimiter {
-    windows: [Window; 4],
+    windows: [Window; 5],
 }
 
 impl PreAuthLimiter {
@@ -172,7 +178,35 @@ mod tests {
             Admission::Allowed
         );
         assert_eq!(
+            limiter.admit(Purpose::OwnerSessionResume, peer, 0),
+            Admission::Allowed
+        );
+        assert_eq!(
             limiter.admit(Purpose::FailedDeviceAuthentication, peer, 0),
+            Admission::Allowed
+        );
+    }
+
+    #[test]
+    fn owner_session_resume_has_independent_30_per_minute_budget() {
+        let mut limiter = PreAuthLimiter::new();
+        let peer = ip("192.0.2.88");
+        for _ in 0..OWNER_RESUME.limit {
+            assert_eq!(
+                limiter.admit(Purpose::OwnerSessionResume, peer, 0),
+                Admission::Allowed
+            );
+        }
+        assert_eq!(
+            limiter.admit(Purpose::OwnerSessionResume, peer, 0),
+            Admission::Limited
+        );
+        assert_eq!(
+            limiter.admit(Purpose::OwnerCeremonyStart, peer, 0),
+            Admission::Allowed
+        );
+        assert_eq!(
+            limiter.admit(Purpose::OwnerSessionResume, peer, WINDOW_MS),
             Admission::Allowed
         );
     }

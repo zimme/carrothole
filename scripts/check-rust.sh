@@ -1371,10 +1371,32 @@ sed 's/ed_ok && mldsa_ok/ed_ok/' src/identity/mod.rs > "$work/src/identity/mod.r
 require_failed_test identity::tests::hybrid_signature_requires_both_ed25519_and_mldsa65 --lib
 cp src/identity/mod.rs "$work/src/identity/mod.rs"
 
+# R1/R3 security witnesses: SSE non-rotating session revocation, StopRoute action/subject
+# authorization, websocket_hosts subset/cap validation, and proxy spoofing header stripping.
+sed 's/if !active {/if false {/' src/api/server/events.rs > "$work/src/api/server/events.rs"
+require_failed_test api::server::events::tests::sse_authenticates_once_rotates_only_on_connect_and_revokes_on_tick --lib
+cp src/api/server/events.rs "$work/src/api/server/events.rs"
+
+sed 's/OwnerAction::StopRoute,/OwnerAction::DenyRequest,/' src/policy/store/requests.rs > "$work/src/policy/store/requests.rs"
+require_failed_test stop_route_requires_exact_authorization_and_releases_without_violating_triggers --test grants
+cp src/policy/store/requests.rs "$work/src/policy/store/requests.rs"
+
+sed -e 's/if self.websocket_hosts.len() > 128 {/if false {/' \
+  -e 's/if !app_hosts.contains(host) {/if false {/' \
+  src/deploy/manifest.rs > "$work/src/deploy/manifest.rs"
+require_failed_test deploy::manifest::tests::validates_websocket_hosts_invariants --lib
+cp src/deploy/manifest.rs "$work/src/deploy/manifest.rs"
+
+sed -e 's/| "true-client-ip"/| "x-disabled-true-client-ip"/' \
+  -e 's/| "cf-connecting-ip"/| "x-disabled-cf-connecting-ip"/' \
+  src/http_bridge.rs > "$work/src/http_bridge.rs"
+require_failed_test strips_proxy_client_ip_and_via_headers --test http_bridge
+cp src/http_bridge.rs "$work/src/http_bridge.rs"
+
 # O02: a skipped or removed witness must not pass silently.
 declared=$(grep -c '^require_failed_test ' "$0")
-[ "$rejected" -ge 238 ] && [ "$rejected" -eq "$declared" ] || {
-  echo "Expected $declared mutation witnesses (at least 238), ran $rejected" >&2
+[ "$rejected" -ge 260 ] && [ "$rejected" -eq "$declared" ] || {
+  echo "Expected $declared mutation witnesses (at least 260), ran $rejected" >&2
   exit 1
 }
 

@@ -24,7 +24,7 @@ use super::webauthn::{
     MAX_CREDENTIAL_ID, RelyingParty, RequestOptions, verify_assertion, verify_registration,
 };
 use super::{CommandSigner, OwnerError, VerifiedOwnerCommand};
-use crate::identity::{Entropy, OfflineOwnerProof, OwnerKeyCommitment, PublicKey, push_bytes};
+use crate::identity::{Entropy, OfflineOwnerProof, OwnerKeyCommitment, PublicKey, hex, push_bytes};
 use crate::store::{Store, StoreError, Tx};
 
 /// Seconds a ceremony challenge stays valid.
@@ -124,6 +124,33 @@ pub struct CredentialView {
     pub sign_count: u32,
     pub created_at: u64,
     pub last_used_at: Option<u64>,
+    pub label: Option<String>,
+    pub aaguid: Option<String>,
+}
+
+/// Validate a human-readable passkey label (1..=64 trimmed chars, no control
+/// characters, and no `<` or `>`).
+pub fn validate_passkey_label(raw: &str) -> Result<String, OwnerError> {
+    if raw.chars().any(|c| c.is_control() || c == '<' || c == '>') {
+        return Err(OwnerError::Malformed);
+    }
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    if !(1..=64).contains(&len) {
+        return Err(OwnerError::Malformed);
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn format_aaguid(bytes: &[u8; 16]) -> String {
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&bytes[0..4]),
+        hex(&bytes[4..6]),
+        hex(&bytes[6..8]),
+        hex(&bytes[8..10]),
+        hex(&bytes[10..16])
+    )
 }
 
 /// One owner audit event. Holds no signature, cookie, CSRF token, challenge or raw
@@ -242,6 +269,16 @@ impl OwnerAuthority {
         credential_set(store.reader())
     }
 
+    /// True iff no active passkeys are registered yet (used for onboarding status).
+    pub fn needs_first_passkey(&self, store: &Store) -> Result<bool, OwnerError> {
+        let has_active: bool = store.reader().query_row(
+            "SELECT EXISTS (SELECT 1 FROM owner_credentials WHERE status = 'active')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(!has_active)
+    }
+
     pub fn credentials(
         &self,
         store: &Store,
@@ -249,7 +286,8 @@ impl OwnerAuthority {
     ) -> Result<Vec<CredentialView>, OwnerError> {
         let conn = store.reader();
         let mut statement = conn.prepare(
-            "SELECT id, algorithm, public_key, sign_count, status, created_at, last_used_at
+            "SELECT id, algorithm, public_key, sign_count, status, created_at, last_used_at,
+                    label, aaguid
              FROM owner_credentials ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], |r| {
@@ -261,11 +299,20 @@ impl OwnerAuthority {
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<Vec<u8>>>(8)?,
             ))
         })?;
         let mut views = Vec::new();
         for row in rows {
-            let (id, algorithm, key, count, status, created, used) = row?;
+            let (id, algorithm, key, count, status, created, used, label, aaguid) = row?;
+            let aaguid = aaguid
+                .map(|bytes| {
+                    <[u8; 16]>::try_from(bytes)
+                        .map(|arr| format_aaguid(&arr))
+                        .map_err(|_| corrupt())
+                })
+                .transpose()?;
             views.push(CredentialView {
                 digest: credential_digest(&id, algorithm, &key),
                 credential_id: id,
@@ -274,6 +321,8 @@ impl OwnerAuthority {
                 sign_count: u32::try_from(count).map_err(|_| corrupt())?,
                 created_at: from_sql(created)?,
                 last_used_at: used.map(from_sql).transpose()?,
+                label,
+                aaguid,
             });
         }
         Ok(views)
@@ -373,11 +422,61 @@ impl OwnerAuthority {
         now: u64,
         entropy: &mut dyn Entropy,
     ) -> Result<SessionCheck<ReadSession>, OwnerError> {
-        let (_, expires_at, rotated) = self.lookup(store, cookie, None, now, entropy)?;
-        Ok(SessionCheck {
-            session: ReadSession::after_authentication(expires_at),
-            rotated,
-        })
+        let (check, _) = self.authenticate_read_id(store, cookie, now, entropy)?;
+        Ok(check)
+    }
+
+    /// Authenticate a read request by its session cookie value and also return the
+    /// session row ID for subsequent non-rotating [`Self::session_is_active`] ticks.
+    pub fn authenticate_read_id(
+        &self,
+        store: &mut Store,
+        cookie: Option<&str>,
+        now: u64,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(SessionCheck<ReadSession>, [u8; 16]), OwnerError> {
+        let (id, expires_at, rotated) = self.lookup(store, cookie, None, now, entropy)?;
+        Ok((
+            SessionCheck {
+                session: ReadSession::after_authentication(expires_at),
+                rotated,
+            },
+            id,
+        ))
+    }
+
+    /// Read-only, non-rotating session check for streaming endpoints (e.g. SSE
+    /// keepalive ticks): verifies that the session still exists, has not hit its
+    /// absolute or idle expiry, and belongs to an active credential, without
+    /// mutating `token_hash` or `last_seen`.
+    pub fn session_is_active(
+        &self,
+        store: &Store,
+        session_id: &[u8; 16],
+        now: u64,
+    ) -> Result<bool, OwnerError> {
+        let conn = store.reader();
+        let row = conn
+            .query_row(
+                "SELECT s.last_seen, s.expires_at, c.status
+                 FROM owner_sessions s
+                 JOIN owner_credentials c ON c.id = s.credential
+                 WHERE s.id = ?1",
+                [session_id.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((last_seen, expires_at, status)) = row else {
+            return Ok(false);
+        };
+        let (last_seen, expires_at) = (from_sql(last_seen)?, from_sql(expires_at)?);
+        Ok(status == "active" && now < expires_at && now < last_seen.saturating_add(SESSION_IDLE))
     }
 
     /// Authenticate a write request: exact `Origin`, session cookie and the
@@ -549,6 +648,20 @@ impl OwnerAuthority {
         attestation: &Attestation,
         now: u64,
     ) -> Result<CredentialView, OwnerError> {
+        self.finish_registration_with_label(store, session, ceremony, attestation, None, now)
+    }
+
+    /// Finish a registration ceremony with an optional human-readable label.
+    pub fn finish_registration_with_label(
+        &self,
+        store: &mut Store,
+        session: Option<&WriteSession>,
+        ceremony: &CeremonyId,
+        attestation: &Attestation,
+        label: Option<&str>,
+        now: u64,
+    ) -> Result<CredentialView, OwnerError> {
+        let label = label.map(validate_passkey_label).transpose()?;
         let now_sql = sql_time(now)?;
         self.finish(store, ceremony, now, |conn, challenge| {
             if challenge.session != session.map(|s| *s.id()) {
@@ -570,16 +683,19 @@ impl OwnerAuthority {
                 return Err(OwnerError::DuplicateCredential);
             }
             Ok(move |conn: &Connection| {
+                let aaguid_formatted = format_aaguid(&credential.aaguid);
                 conn.execute(
                     "INSERT INTO owner_credentials
-                     (id, algorithm, public_key, sign_count, status, created_at)
-                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                     (id, algorithm, public_key, sign_count, status, created_at, label, aaguid)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7)",
                     params![
                         credential.id,
                         credential.key.algorithm,
                         credential.key.key,
                         credential.sign_count,
-                        now_sql
+                        now_sql,
+                        label.as_deref(),
+                        credential.aaguid.as_slice()
                     ],
                 )?;
                 advance_revision(conn)?;
@@ -605,8 +721,65 @@ impl OwnerAuthority {
                     sign_count: credential.sign_count,
                     created_at: now,
                     last_used_at: None,
+                    label,
+                    aaguid: Some(aaguid_formatted),
                 })
             })
+        })
+    }
+
+    /// Update the human-readable label on an active passkey without altering its
+    /// identity fields or credential-set revision.
+    pub fn rename_passkey(
+        &self,
+        store: &mut Store,
+        session: &WriteSession,
+        credential_id: &[u8],
+        label: &str,
+        now: u64,
+    ) -> Result<(), OwnerError> {
+        if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID {
+            return Err(OwnerError::Malformed);
+        }
+        let label = validate_passkey_label(label)?;
+        store.transaction(|tx| {
+            if now >= session.expires_at() {
+                return Err(OwnerError::NoSession);
+            }
+            let conn = tx.connection();
+            let live: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM owner_sessions WHERE id = ?1)",
+                [session.id().as_slice()],
+                |r| r.get(0),
+            )?;
+            if !live {
+                return Err(OwnerError::NoSession);
+            }
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM owner_credentials WHERE id = ?1",
+                    [credential_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match status.as_deref() {
+                None => return Err(OwnerError::UnknownCredential),
+                Some("active") => {}
+                Some(_) => return Err(OwnerError::RevokedCredential),
+            }
+            conn.execute(
+                "UPDATE owner_credentials SET label = ?2 WHERE id = ?1 AND status = 'active'",
+                params![credential_id, label],
+            )?;
+            audit(
+                conn,
+                now,
+                "passkey-labeled",
+                Some(credential_id),
+                None,
+                None,
+                None,
+            )
         })
     }
 

@@ -36,7 +36,7 @@ test "$health" = ok
 test "$(probe --fail "http://$management/livez")" = ok
 test "$(probe --fail "http://$management/readyz")" = '{"ready":true}'
 probe --fail "http://$management/" | grep -q 'Carrothole'
-for asset in app.js digest.js grants.js style.css; do
+for asset in activity.js app.js digest.js dom.js events.js grants.js style.css telemetry.js theme.js; do
   probe --fail --output /dev/null "http://$management/dashboard/$asset"
 done
 test "$(probe --output /dev/null --write-out '%{http_code}' "http://$management/api/v1/owner/overview")" = 401

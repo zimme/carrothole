@@ -480,6 +480,7 @@ pub fn run_initial_setup(args: &[&str]) -> bool {
                 owner_public_key,
                 channel,
                 application_hostnames: Vec::new(),
+                websocket_hosts: Vec::new(),
                 manage_dns: true,
                 volume_size_gb: 1,
                 application_name: None,

@@ -6,7 +6,7 @@ use crate::policy::{PolicyError, WorkKind};
 use crate::quic::{CancelToken, CancelTrigger, CurrentGeneration, cancel_pair};
 use crate::store::{Store, StoreError};
 use crate::stream::ReliableSession;
-use crate::transport::{CloseReason, Generation, SessionId};
+use crate::transport::{CloseReason, Generation, SessionId, Transport};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,7 +57,20 @@ struct Active {
     /// Resolves (with an error) once the session's handle is dropped.
     released: oneshot::Receiver<()>,
     generation: Generation,
+    transport: Transport,
+    connected_at: u64,
+    last_seen_at: Arc<AtomicU64>,
 }
+
+/// Read-only presence snapshot for one active connector session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PresenceSnapshot {
+    pub transport: Transport,
+    pub connected_at: u64,
+    pub last_seen_at: u64,
+}
+
+const TOUCH_THROTTLE_SECS: u64 = 5;
 
 /// Why [`SessionOwner::issue`] issued nothing.
 #[derive(Debug)]
@@ -121,11 +134,22 @@ impl SessionOwner {
     /// active-device check and takes the next generation in one transaction, and
     /// registers the session without touching the live one. Refused once the owner is
     /// shut down, checked under the same locks.
+    #[cfg(test)]
     pub(crate) fn issue(
         &self,
         enrollment: EnrollmentId,
         device: PublicKey,
         session: SessionId,
+    ) -> Result<Issued, IssueError> {
+        self.issue_with_transport(enrollment, device, session, Transport::Quic)
+    }
+
+    pub(crate) fn issue_with_transport(
+        &self,
+        enrollment: EnrollmentId,
+        device: PublicKey,
+        session: SessionId,
+        transport: Transport,
     ) -> Result<Issued, IssueError> {
         let mut store = lock(&self.store);
         if lock(&self.slots).closed {
@@ -134,8 +158,9 @@ impl SessionOwner {
         // Keep the store locked through registration to serialize revocation, but
         // never block shutdown or other sessions on a SQLite transaction. Shutdown
         // may consume a generation without installing it. Generations are never reused.
+        let connected_at = self.clock.now();
         let issue = store
-            .issue_session(&enrollment, &device, self.clock.now())
+            .issue_session(&enrollment, &device, connected_at)
             .map_err(IssueError::Policy)?;
         let mut state = lock(&self.slots);
         if state.closed {
@@ -143,6 +168,7 @@ impl SessionOwner {
         }
         let (trigger, token) = cancel_pair();
         let (release_tx, released) = oneshot::channel();
+        let last_seen_at = Arc::new(AtomicU64::new(connected_at));
         let slot = state.slots.entry(enrollment).or_insert_with(|| Slot {
             current: CurrentGeneration::new(issue.generation),
             active: None,
@@ -154,6 +180,9 @@ impl SessionOwner {
                 trigger,
                 released,
                 generation: issue.generation,
+                transport,
+                connected_at,
+                last_seen_at: Arc::clone(&last_seen_at),
             },
         );
         let handle = SessionHandle {
@@ -164,6 +193,7 @@ impl SessionOwner {
             token: token.clone(),
             current: slot.current.clone(),
             activated: AtomicBool::new(false),
+            last_seen_at,
             cleanup_timeout: self.cleanup_timeout,
             blocked: Arc::clone(&self.blocked),
             _release: Release {
@@ -288,6 +318,39 @@ impl SessionOwner {
             .and_then(|slot| slot.active.as_ref().map(|a| a.generation))
     }
 
+    /// Read-only presence snapshot for one enrollment's installed session.
+    pub fn presence(&self, enrollment: &EnrollmentId) -> Option<PresenceSnapshot> {
+        lock(&self.slots)
+            .slots
+            .get(enrollment)
+            .and_then(|slot| slot.active.as_ref())
+            .map(|active| PresenceSnapshot {
+                transport: active.transport,
+                connected_at: active.connected_at,
+                last_seen_at: active.last_seen_at.load(Ordering::Acquire),
+            })
+    }
+
+    /// Read-only presence snapshots for all currently installed sessions.
+    pub fn all_presence(&self) -> HashMap<EnrollmentId, PresenceSnapshot> {
+        lock(&self.slots)
+            .slots
+            .iter()
+            .filter_map(|(enrollment, slot)| {
+                slot.active.as_ref().map(|active| {
+                    (
+                        *enrollment,
+                        PresenceSnapshot {
+                            transport: active.transport,
+                            connected_at: active.connected_at,
+                            last_seen_at: active.last_seen_at.load(Ordering::Acquire),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Installed (bound) sessions.
     pub fn active_sessions(&self) -> usize {
         lock(&self.slots)
@@ -395,6 +458,7 @@ pub struct SessionHandle {
     token: CancelToken,
     current: CurrentGeneration,
     activated: AtomicBool,
+    last_seen_at: Arc<AtomicU64>,
     cleanup_timeout: Duration,
     blocked: Arc<AtomicU64>,
     _release: Release,
@@ -499,6 +563,20 @@ impl SessionHandle {
     pub fn token(&self) -> CancelToken {
         self.token.clone()
     }
+
+    /// Record live activity on this session at Unix timestamp `now`, throttled to
+    /// at most once every [`TOUCH_THROTTLE_SECS`] seconds to avoid atomic contention.
+    pub fn touch(&self, now: u64) {
+        if !self.is_current() {
+            return;
+        }
+        let prev = self.last_seen_at.load(Ordering::Relaxed);
+        if now >= prev.saturating_add(TOUCH_THROTTLE_SECS) {
+            let _ =
+                self.last_seen_at
+                    .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
 }
 
 impl fmt::Debug for SessionHandle {
@@ -522,4 +600,133 @@ pub async fn serve_until_closed<S: ReliableSession>(
     let _ = session.close(reason).await;
     drop(handle);
     reason
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{Entropy, EntropyUnavailable, HostIdentity, SEED_LEN};
+    use crate::store::open_host_state;
+    use rusqlite::params;
+
+    struct FixedClock(u64);
+    impl Clock for FixedClock {
+        fn now(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct FixedEntropy(u8);
+    impl Entropy for FixedEntropy {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyUnavailable> {
+            buf.fill(self.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn presence_tracks_active_transport_and_throttles_touch() {
+        let dir =
+            std::env::temp_dir().join(format!("carrothole-presence-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = open_host_state(
+            &dir.join("state"),
+            &mut FixedEntropy(7),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let device_q = HostIdentity::from_seed(&zeroize::Zeroizing::new([5; SEED_LEN]))
+            .unwrap()
+            .public_key();
+        let device_w = HostIdentity::from_seed(&zeroize::Zeroizing::new([6; SEED_LEN]))
+            .unwrap()
+            .public_key();
+        let enr_quic = EnrollmentId([1; 16]);
+        let enr_wss = EnrollmentId([2; 16]);
+        let now = 1_800_000_000u64;
+        state
+            .store
+            .transaction(|tx| {
+                let conn = tx.connection();
+                for (enr, dev, label) in [
+                    (enr_quic, &device_q, "quic-dev"),
+                    (enr_wss, &device_w, "wss-dev"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO enrollments (id, public_key, label, status, created_at)
+                         VALUES (?1, ?2, ?3, 'active', 1)",
+                        params![enr.as_bytes().as_slice(), dev.as_bytes().as_slice(), label],
+                    )?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        let owner = SessionOwner::new(
+            Arc::new(Mutex::new(state.store)),
+            Duration::from_secs(1),
+            Box::new(FixedClock(now)),
+        );
+        assert!(owner.all_presence().is_empty());
+
+        let issued_q = owner
+            .issue_with_transport(
+                enr_quic,
+                device_q,
+                SessionId::new([11; 16]).unwrap(),
+                Transport::Quic,
+            )
+            .unwrap();
+        // Pending (unactivated) session is not online yet.
+        assert_eq!(owner.presence(&enr_quic), None);
+        // Touch before activation is a no-op.
+        issued_q.handle.touch(now + 20);
+
+        assert!(issued_q.handle.activate().unwrap().is_none());
+        assert_eq!(
+            owner.presence(&enr_quic),
+            Some(PresenceSnapshot {
+                transport: Transport::Quic,
+                connected_at: now,
+                last_seen_at: now,
+            })
+        );
+
+        // Throttled below 5 seconds.
+        issued_q.handle.touch(now + 4);
+        assert_eq!(owner.presence(&enr_quic).unwrap().last_seen_at, now);
+
+        // Advances at >= 5 seconds.
+        issued_q.handle.touch(now + 5);
+        assert_eq!(owner.presence(&enr_quic).unwrap().last_seen_at, now + 5);
+
+        // Throttled again until +5s after the last update.
+        issued_q.handle.touch(now + 9);
+        assert_eq!(owner.presence(&enr_quic).unwrap().last_seen_at, now + 5);
+        issued_q.handle.touch(now + 10);
+        assert_eq!(owner.presence(&enr_quic).unwrap().last_seen_at, now + 10);
+
+        // Second session over WSS.
+        let issued_w = owner
+            .issue_with_transport(
+                enr_wss,
+                device_w,
+                SessionId::new([12; 16]).unwrap(),
+                Transport::Wss,
+            )
+            .unwrap();
+        assert!(issued_w.handle.activate().unwrap().is_none());
+        let all = owner.all_presence();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.get(&enr_wss).unwrap().transport, Transport::Wss);
+
+        // Dropping handle clears presence.
+        drop(issued_q.handle);
+        assert_eq!(owner.presence(&enr_quic), None);
+        assert_eq!(owner.all_presence().len(), 1);
+        drop(issued_w.handle);
+        assert!(owner.all_presence().is_empty());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

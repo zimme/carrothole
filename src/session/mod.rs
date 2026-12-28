@@ -75,7 +75,7 @@ mod store;
 mod wss;
 
 pub use handshake::{ConnectorAdmission, ConnectorAuthenticator, HostAdmission, HostAuthenticator};
-pub use owner::{SessionHandle, SessionOwner, serve_until_closed};
+pub use owner::{PresenceSnapshot, SessionHandle, SessionOwner, serve_until_closed};
 pub use peers::{PeerLimiter, PeerPermit};
 pub use quic::{accept_quic, bind_quic, connect_quic};
 pub use reconnect::{MAX_RECONNECT_DELAY, ReconnectPolicy};

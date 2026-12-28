@@ -20,6 +20,9 @@ never deploy that fixture.
 | `CARROTHOLE_QUIC_EPHEMERAL` | `true` to generate the session certificate at startup |
 
 Keep each device's state directory private and separate from the host and owner.
+Client machines can supervise `carrothole connector` with
+[`carrothole service`](protocol.md#connector-service-cli) (`install`, `status`,
+`uninstall`).
 Back up the stopped host before upgrading; restore the matching backup and binary
 together for rollback (see [operations](operations.md#private-state-backup-and-restore)).
 
@@ -43,12 +46,14 @@ longer or fail independently.
 
 Set `CARROTHOLE_WEBSOCKET_HOSTS` to an exact comma-separated list (for example
 `api.example.com,events.example.com`) to allow WebSocket upgrades on those application
-routes. Omit it to deny upgrades.
+routes. Omit it to deny upgrades. In declarative `carrothole.json` deployments,
+`websocket_hosts` (up to 128 exact FQDNs within `application_hostnames`, excluding
+`carrothole.<domain>`) populates `CARROTHOLE_WEBSOCKET_HOSTS` and enables
+`EnableWebSockets` on the application Pull Zone only when non-empty.
 
 Wildcards, duplicates, the management hostname, blank values, and more than 128 names
 fail startup. Each name still requires an active HTTP lease, and the application CDN
-must independently pass upgrades (the deployment template keeps that switch disabled
-pending hosted acceptance). Connector WSS works independently.
+must independently pass upgrades. Connector WSS works independently.
 
 ### TCP and UDP routes
 

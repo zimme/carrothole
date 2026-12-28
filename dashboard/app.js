@@ -1,3 +1,6 @@
+import { createActivityController } from "./activity.js";
+import { $, failureMessage, text } from "./dom.js";
+import { createEventStream } from "./events.js";
 import {
   approveEnrollment,
   createGrant,
@@ -7,34 +10,39 @@ import {
   requestAddPasskeyOptions,
   revokeEnrollment,
   revokeGrant,
+  stopRoute,
 } from "./grants.js";
-/** @param {unknown} error */
-function failureMessage(error) {
-  return error instanceof Error ? error.message : "The operation failed.";
-}
+import { renderMetrics } from "./telemetry.js";
 
 const API = "/api/v1";
+const ZERO_AAGUID = "00000000-0000-0000-0000-000000000000";
+
 /** @type {string | null} */
 let csrf = null;
+let isSignedIn = false;
+/** @type {import("./types").SseConnectionState} */
+let lastSseState = "offline";
+
 /** @type {import("./types").Enrollment[]} */
 let loadedEnrollments = [];
+/** @type {Map<string, string>} */
+let enrollmentLabels = new Map();
+/** @type {Map<string, { status: string, revision: number, activeGrants: number, pendingRequests: number }>} */
+let enrollmentMetaById = new Map();
+/** @type {Map<string, import("./types").Reservation>} */
+let reservationsById = new Map();
+/** @type {import("./types").TelemetrySnapshot | null} */
+let latestMetrics = null;
+/** @type {Map<string, {badge: HTMLElement, detail: HTMLElement | null}>} */
+let presenceElements = new Map();
 let selectedDevice = "";
 let overviewGeneration = 0;
+let tunnelTargetSeq = 0;
 /** @type {import("./types").Suggestions | undefined} */
 let endpoints;
 /** @type {import("./types").Approval | null} */
 let approval = null;
-/** @typedef {import("./types").Controls} Controls */
-/**
- * @template {string} K
- * @param {K} id
- * @returns {K extends keyof Controls ? Controls[K] : HTMLElement}
- */
-function $(id) {
-  const element = document.getElementById(id);
-  if (!element) throw Error("Missing dashboard element " + id);
-  return /** @type {K extends keyof Controls ? Controls[K] : HTMLElement} */ (element);
-}
+
 /** @param {string} s */
 const dec = (s) =>
   Uint8Array.from(
@@ -78,29 +86,112 @@ async function req(path, opt = {}) {
   csrf = r.headers.get("X-Carrothole-CSRF") || csrf;
   return r.status === 204 ? null : r.json();
 }
+
+const activity = createActivityController({ request: req });
+
+/** @param {import("./types").SseConnectionState} state */
+function updateSseStatus(state) {
+  const pill = $("sse-status");
+  const shouldHide = !isSignedIn || state === "offline" || typeof globalThis.EventSource !== "function";
+  if (shouldHide) {
+    if (lastSseState !== "offline" || !pill.hidden) {
+      lastSseState = "offline";
+      pill.hidden = true;
+      pill.className = "tag sse-status";
+      pill.textContent = "Reconnecting";
+    }
+    return;
+  }
+  if (lastSseState === state && !pill.hidden) return;
+  lastSseState = state;
+  pill.hidden = false;
+  if (state === "live") {
+    pill.className = "tag active sse-status";
+    pill.textContent = "Live";
+  } else {
+    pill.className = "tag pending sse-status";
+    pill.textContent = "Reconnecting";
+  }
+}
+
+/** @param {import("./types").SseStatePayload} payload */
+function onStateEvent(payload) {
+  if (!isSignedIn) return;
+  if (Array.isArray(payload.devices)) {
+    void renderDevices(payload.devices, payload.suggestions ?? endpoints, {
+      pendingReviewCount: typeof payload.pendingReviewCount === "number" ? payload.pendingReviewCount : undefined,
+      activeDeviceCount: typeof payload.activeDeviceCount === "number" ? payload.activeDeviceCount : undefined,
+      fromSse: true,
+      presenceMap: payload.presence,
+    });
+  }
+  if (payload.overview) {
+    renderOverview(payload.overview, !payload.metrics);
+  }
+  if (payload.metrics) {
+    latestMetrics = payload.metrics;
+    renderMetrics(payload.metrics, { enrollmentLabels, reservationsById });
+  }
+  if (!Array.isArray(payload.devices) && payload.presence && typeof payload.presence === "object") {
+    updateDevicePresence(payload.presence);
+  }
+}
+
+const events = createEventStream({
+  url: API + "/owner/events",
+  onState: onStateEvent,
+  onExpired() {
+    showLogin();
+    note("Session expired. Sign in again.", true);
+  },
+  onStatusChange: updateSseStatus,
+});
+
 function showLogin() {
   closeApproval();
+  isSignedIn = false;
+  events.stop();
+  activity.reset();
   $("workspace").hidden = true;
   $("sign-in").hidden = false;
   $("sign-out").hidden = true;
   csrf = null;
   loadedEnrollments = [];
+  enrollmentLabels = new Map();
+  enrollmentMetaById = new Map();
+  reservationsById = new Map();
+  latestMetrics = null;
+  presenceElements = new Map();
   loadedPasskeys = null;
   endpoints = undefined;
   overviewGeneration++;
   passkeyGeneration++;
   $("refresh").disabled = false;
   $("workspace").ariaBusy = "false";
-  for (const id of ["active-count", "pending-count", "serving-count", "persistent-count"]) {
-    $(id).textContent = "—";
+  for (const id of /** @type {const} */ (["active-count", "pending-count", "serving-count", "persistent-count"])) {
+    $(id).textContent = "-";
+  }
+  for (const id of /** @type {const} */ (["kpi-uptime", "kpi-requests", "kpi-connections", "kpi-latency", "kpi-status", "kpi-traffic"])) {
+    $(id).textContent = "-";
   }
   $("filter-pending").dataset.attention = "false";
+  $("registration").open = false;
   $("passkeys-section").open = false;
   $("passkeys-message").textContent = "Manage passkeys for owner access and team backup.";
   resetDevices(true);
   resetRoutes(true);
   detachAccess();
-  for (const id of ["devices", "activity", "reservations", "passkey-list", "notice"]) {
+  for (const id of [
+    "devices",
+    "activity",
+    "reservations",
+    "passkey-list",
+    "notice",
+    "chart-requests",
+    "chart-traffic",
+    "telemetry-tunnels",
+    "telemetry-devices",
+  ]) {
     $(id).replaceChildren();
   }
 }
@@ -197,6 +288,19 @@ function hostDomain() {
   return host.startsWith("carrothole.") ? host.slice("carrothole.".length) : host || "example.com";
 }
 
+/** @param {string} raw */
+function parseOptionalPasskeyLabel(raw) {
+  if (/[\u0000-\u001f\u007f<>]/.test(raw)) {
+    throw Error("Passkey label cannot contain control characters or < or >.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 64) {
+    throw Error("Passkey label must be 64 characters or fewer.");
+  }
+  return trimmed;
+}
+
 /** @type {WeakMap<Element, ReturnType<typeof setTimeout>>} */
 const copyTimers = new WeakMap();
 let lastCopyMessage = "";
@@ -245,32 +349,6 @@ async function copyFromTarget(button, target) {
   }
 }
 
-if (typeof document.addEventListener === "function") {
-  if ("CommandEvent" in globalThis) {
-    document.addEventListener(
-      "command",
-      (event) => {
-        const cmdEvent = /** @type {Event & {command?: string, source?: Element | null}} */ (event);
-        if (cmdEvent.command === "--copy" && cmdEvent.source && cmdEvent.target instanceof Element) {
-          void copyFromTarget(cmdEvent.source, cmdEvent.target);
-        }
-      },
-      true,
-    );
-  } else {
-    document.addEventListener("click", (event) => {
-      if (event.defaultPrevented) return;
-      const node = event.target;
-      if (!(node instanceof Element)) return;
-      const button = node.closest?.('button[command="--copy"]');
-      if (!button) return;
-      const targetId = button.getAttribute?.("commandfor");
-      const target = targetId ? document.getElementById(targetId) : null;
-      if (target) void copyFromTarget(button, target);
-    });
-  }
-}
-
 function updateSignatureStatus() {
   const input = $("owner-signature");
   const status = $("signature-status");
@@ -298,6 +376,7 @@ async function registerFirstPasskey() {
   const challengeOutput = $("registration-challenge");
   const copyChallenge = $("copy-challenge");
   const signatureInput = $("owner-signature");
+  const labelInput = $("first-passkey-label");
   const submit = /** @type {HTMLButtonElement} */ ($("registration-form").querySelector("button[type=submit]"));
   signatureInput.value = "";
   updateSignatureStatus();
@@ -326,6 +405,13 @@ async function registerFirstPasskey() {
     if (cleaned !== signatureInput.value) signatureInput.value = cleaned;
     if (!signatureInput.reportValidity()) return;
     const signature = signatureInput.value;
+    let label;
+    try {
+      label = parseOptionalPasskeyLabel(labelInput.value);
+    } catch (e) {
+      note(failureMessage(e), true);
+      return;
+    }
     signatureInput.value = "";
     updateSignatureStatus();
     submit.disabled = true;
@@ -339,9 +425,10 @@ async function registerFirstPasskey() {
       const body = await createPasskeyCredential(options, challenge.ceremony);
       await req("/owner/passkeys/finish", {
         method: "POST",
-        body: JSON.stringify(body),
+        body: JSON.stringify(label ? { ...body, label } : body),
       });
       challengeOutput.value = "";
+      labelInput.value = "";
       note("Passkey registered. Continue with passkey to sign in.");
       $("registration").open = false;
     } catch (e) {
@@ -355,13 +442,30 @@ async function registerFirstPasskey() {
     }
   };
 }
+
+async function checkBootstrapStatus() {
+  try {
+    /** @type {{needsFirstPasskey?: boolean}} */
+    const status = await req("/owner/bootstrap-status");
+    if (!$("sign-in").hidden && status?.needsFirstPasskey === true) {
+      $("registration").open = true;
+    } else {
+      $("registration").open = false;
+    }
+  } catch {
+    // Keep onboarding collapsed when status cannot be determined.
+  }
+}
+
 async function enterWorkspace() {
   if (!csrf) throw Error("Host did not return a CSRF token.");
+  isSignedIn = true;
   $("notice").hidden = true;
   $("sign-in").hidden = true;
   $("workspace").hidden = false;
   $("sign-out").hidden = false;
   await load();
+  events.start();
 }
 
 async function restoreSession() {
@@ -369,9 +473,11 @@ async function restoreSession() {
     await req("/owner/sign-in/resume", { method: "POST" });
     await enterWorkspace();
   } catch (error) {
-    if (!$("sign-in").hidden) return;
-    showLogin();
-    note(failureMessage(error), true);
+    if ($("sign-in").hidden) {
+      showLogin();
+      note(failureMessage(error), true);
+    }
+    await checkBootstrapStatus();
   }
 }
 
@@ -395,16 +501,62 @@ async function signIn() {
     button.ariaBusy = "false";
   }
 }
-/** @template {keyof HTMLElementTagNameMap} T
- * @param {T} tag
- * @param {string} cls
- * @param {string} value */
-const text = (tag, cls, value) => {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  n.textContent = value;
-  return n;
-};
+
+/** @param {string} binding */
+function makeCopyControl(binding) {
+  const targetId = `tunnel-target-${++tunnelTargetSeq}`;
+  const wrap = text("span", "copy", "");
+  const hiddenTarget = text("span", "sr-only", binding);
+  hiddenTarget.id = targetId;
+  const copyBtn = text("button", "copy-button", "Copy");
+  copyBtn.type = "button";
+  copyBtn.setAttribute?.("command", "--copy");
+  copyBtn.setAttribute?.("commandfor", targetId);
+  copyBtn.setAttribute?.("aria-label", `Copy ${binding}`);
+  const tip = text("span", "tip", "");
+  tip.setAttribute?.("role", "status");
+  wrap.append(hiddenTarget, copyBtn, tip);
+  return wrap;
+}
+
+/**
+ * @param {HTMLElement} badge
+ * @param {HTMLElement | null} detail
+ * @param {import("./types").DevicePresence | undefined} presence
+ */
+function applyPresenceBadge(badge, detail, presence) {
+  const online = Boolean(presence?.online);
+  badge.className = online ? "tag active presence-badge" : "tag presence-badge";
+  const transport = presence?.transport ? String(presence.transport).toUpperCase() : "";
+  badge.textContent = online ? (transport ? `Online · ${transport}` : "Online") : "Offline";
+  if (online && (presence?.connectedAt || presence?.lastSeenAt)) {
+    const parts = [];
+    if (presence.connectedAt) parts.push(`Connected ${new Date(presence.connectedAt * 1000).toLocaleString()}`);
+    if (presence.lastSeenAt) parts.push(`Last seen ${new Date(presence.lastSeenAt * 1000).toLocaleString()}`);
+    const info = parts.join(" · ");
+    badge.setAttribute?.("title", info);
+    if (detail) detail.textContent = info;
+  } else {
+    badge.setAttribute?.("title", "Connector offline");
+    if (detail) detail.textContent = "Connector offline";
+  }
+}
+
+/** @param {Record<string, import("./types").DevicePresence>} presenceMap */
+function updateDevicePresence(presenceMap) {
+  for (const [id, els] of presenceElements.entries()) {
+    const next = presenceMap[id] ?? { online: false, transport: null, connectedAt: null, lastSeenAt: null };
+    applyPresenceBadge(els.badge, els.detail, next);
+  }
+  for (const item of loadedEnrollments) {
+    if (Object.hasOwn(presenceMap, item.id)) {
+      item.presence = presenceMap[item.id];
+    } else {
+      item.presence = { online: false, transport: null, connectedAt: null, lastSeenAt: null };
+    }
+  }
+}
+
 /** @param {Pick<import("./types").GrantTerms, "scope">} grant */
 function grantScopeLabel(grant) {
   if (grant.scope.protocol === "http-dynamic") return `HTTP · New names under ${grant.scope.zone}`;
@@ -647,6 +799,14 @@ function detachAccess() {
   refreshGrantForm();
 }
 
+/** @param {HTMLDetailsElement} row */
+function reattachAccess(row) {
+  const panel = $("device-access");
+  row.insertBefore(panel, row.lastElementChild);
+  panel.hidden = false;
+  refreshGrantForm();
+}
+
 /** @param {HTMLDetailsElement} row @param {string} id */
 async function showAccess(row, id) {
   if (!row.open) {
@@ -744,7 +904,7 @@ function openApproval(enrollment, suggestions, existing = []) {
     });
     if (input.disabled) input.parentElement?.append(" (already granted)");
   }
-  const available = choices.filter(({input}) => !input.disabled).length;
+  const available = choices.filter(({ input }) => !input.disabled).length;
   const zone = suggestions?.trustedHttpZone;
   const dynamicZone = zone && isExactHostname(zone) &&
     !existing.some(g => g.scope.protocol === "http-dynamic") ? zone : undefined;
@@ -901,7 +1061,7 @@ async function submitApproval(event) {
   try {
     await approveEnrollment(review.enrollment, grants, {
       extendAccess: review.enrollment.status === "active",
-      trustedHttp: zone ? {zone, quota, maxLifetimeSeconds, expiresAt} : undefined,
+      trustedHttp: zone ? { zone, quota, maxLifetimeSeconds, expiresAt } : undefined,
       request: req,
       getAssertion,
       signal: controller.signal,
@@ -915,7 +1075,7 @@ async function submitApproval(event) {
     closeApproval();
     note(review.enrollment.status === "active" ? "Device access updated." : grants.length || zone ? "Device approved with the selected permissions." : "Device approved without route access.");
     await load();
-    $("refresh").focus({preventScroll: true});
+    $("refresh").focus({ preventScroll: true });
   } catch (error) {
     if (approval !== review) return;
     $("approval-message").textContent = error instanceof Error && error.name === "NotAllowedError"
@@ -1083,11 +1243,14 @@ function overviewFilter(group, labels) {
 const resetDevices = overviewFilter("devices", { pending: "Devices needing review", active: "Approved devices" });
 const resetRoutes = overviewFilter("reservations", { serving: "Serving tunnels", persistent: "Persistent routes" });
 
-/** @param {{reservations: {protocol:string, hostname:string|null, port:number|null, persistent:boolean, state:string, serving:boolean, device?:string|null}[], events: {event:string, action?:string, at:number}[], truncated:boolean}} data */
-function renderOverview(data) {
-  const routes = $("reservations"), activity = $("activity");
+/**
+ * @param {import("./types").OverviewResponse} data
+ * @param {boolean} [refreshMetrics]
+ */
+function renderOverview(data, refreshMetrics = true) {
+  reservationsById = new Map(data.reservations.map((item) => [item.requestId, item]));
+  const routes = $("reservations");
   routes.replaceChildren();
-  activity.replaceChildren();
   $("serving-count").textContent = String(data.reservations.filter((item) => item.serving === true).length) + (data.truncated ? "+" : "");
   const count = data.reservations.filter((item) => item.persistent).length;
   $("persistent-count").textContent = String(count) + (data.truncated ? "+" : "");
@@ -1095,7 +1258,7 @@ function renderOverview(data) {
     const row = text("article", "device tunnel", "");
     const safeHost = typeof item.hostname === "string" && isExactHostname(item.hostname);
     let title;
-    if (safeHost) {
+    if (safeHost && item.hostname) {
       const link = document.createElement("a");
       link.className = "device-main";
       link.href = "https://" + item.hostname;
@@ -1112,10 +1275,34 @@ function renderOverview(data) {
     }
     const kind = item.persistent ? "Persistent" : "Temporary";
     const meta = item.device ? `${item.device} · ${kind}` : kind;
+    const binding = typeof item.hostname === "string" && item.hostname
+      ? `https://${item.hostname}`
+      : `${item.protocol}/${item.port}`;
+    const actions = text("div", "tunnel-actions", "");
+    actions.append(makeCopyControl(binding));
+    if (item.stoppable === true) {
+      const stopBtn = text("button", "danger", "Stop");
+      stopBtn.type = "button";
+      stopBtn.setAttribute?.("aria-label", `Stop ${binding} tunnel`);
+      stopBtn.addEventListener("click", async () => {
+        if (typeof globalThis.confirm === "function" && !globalThis.confirm(`Stop ${binding}?`)) return;
+        stopBtn.disabled = true;
+        try {
+          await stopRoute(item, { request: req, getAssertion });
+          note(`Stopped ${binding}.`);
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not stop tunnel.", true);
+          stopBtn.disabled = false;
+        }
+      });
+      actions.append(stopBtn);
+    }
     row.append(
       title,
       text("span", "meta", meta),
       text("span", item.serving ? "tag active" : "tag", item.serving === true ? "Serving" : item.state === "ready" ? "Offline" : item.state === "provisioning" ? "Setting up DNS and HTTPS" : item.state === "failed" ? "Publication blocked" : item.state),
+      actions,
     );
     row.dataset.filters = [item.serving === true ? "serving" : "", item.persistent ? "persistent" : ""].join(" ");
     routes.append(row);
@@ -1136,25 +1323,176 @@ function renderOverview(data) {
     routes.append(text("p", "meta", "Showing the first 100 reservations."));
   }
   resetRoutes();
-  for (const item of data.events) {
-    const row = text("article", "device", "");
-    row.append(
-      text(
-        "span",
-        "device-main",
-        item.action ? item.event + " · " + item.action : item.event,
-      ),
-      text("time", "meta", new Date(item.at * 1000).toLocaleString()),
-    );
-    activity.append(row);
+  activity.renderOverviewEvents(data.events);
+  if (refreshMetrics && latestMetrics) {
+    renderMetrics(latestMetrics, { enrollmentLabels, reservationsById });
   }
 }
+
+/**
+ * @param {import("./types").Enrollment[]} items
+ * @param {import("./types").Suggestions | undefined} suggestions
+ * @param {{
+ *   pendingReviewCount?: number,
+ *   activeDeviceCount?: number,
+ *   fromSse?: boolean,
+ *   presenceMap?: Record<string, import("./types").DevicePresence>,
+ * }} [options]
+ */
+async function renderDevices(items, suggestions, options = {}) {
+  const host = $("devices");
+  enrollmentLabels = new Map(items.map((item) => [item.id, item.label]));
+  const reviewCount = typeof options.pendingReviewCount === "number"
+    ? options.pendingReviewCount
+    : items.filter((x) => x.status === "pending" || (x.pendingRequests ?? 0) > 0).length;
+  const activeCount = typeof options.activeDeviceCount === "number"
+    ? options.activeDeviceCount
+    : items.filter((x) => x.status === "active").length;
+  $("pending-count").textContent = String(reviewCount);
+  $("filter-pending").dataset.attention = String(reviewCount > 0);
+  $("active-count").textContent = String(activeCount);
+
+  const previous = selectedDevice;
+  const prevSnapshot = previous ? enrollmentMetaById.get(previous) : undefined;
+  const expandedIdentities = new Set(Array.from(host.children, row => {
+    const identity = /** @type {HTMLDetailsElement | null} */ (row.lastElementChild);
+    return identity?.open ? identity.dataset.enrollment : undefined;
+  }));
+
+  // Park the shared panel for this synchronous DOM swap. Preserve drafts
+  // only when the exact same active enrollment is still selected.
+  if (previous) $("workspace").append($("device-access"));
+  host.replaceChildren();
+  presenceElements = new Map();
+  endpoints = suggestions;
+  loadedEnrollments = items.filter(item => item.status === "active");
+  enrollmentMetaById = new Map(items.map((item) => [
+    item.id,
+    {
+      status: item.status,
+      revision: item.revision,
+      activeGrants: item.activeGrants ?? 0,
+      pendingRequests: item.pendingRequests ?? 0,
+    },
+  ]));
+
+  if (!items.length) {
+    detachAccess();
+    resetDevices();
+    const empty = text("div", "empty empty-guide", "");
+    const cmdId = "login-cmd-snippet";
+    const snippet = text("div", "cmd-snippet", "");
+    const code = text("code", "", `carrothole login ${hostDomain()}`);
+    code.id = cmdId;
+    const wrap = text("span", "copy", "");
+    const copyBtn = text("button", "copy-button", "Copy command");
+    copyBtn.type = "button";
+    copyBtn.setAttribute?.("command", "--copy");
+    copyBtn.setAttribute?.("commandfor", cmdId);
+    const tip = text("span", "tip", "");
+    tip.setAttribute?.("role", "status");
+    wrap.append(copyBtn, tip);
+    snippet.append(code, wrap);
+    empty.append(
+      text("p", "", "No devices paired yet."),
+      snippet,
+      text("p", "meta", "1. Run this command on the device you want to connect. 2. Refresh this page to review and approve it."),
+    );
+    host.append(empty);
+    return;
+  }
+
+  let restore;
+  // Keep requests visible above approved devices and retired identities.
+  /** @param {import("./types").Enrollment} item */
+  const rank = item => item.status === "pending" ? 0 : item.pendingRequests ? 1 : item.status === "active" ? 2 : 3;
+  for (const e of [...items].sort((a, b) => rank(a) - rank(b))) {
+    const presenceBadge = text("span", "tag presence-badge", "Offline");
+    const presenceDetail = text("div", "meta", "Connector offline");
+    applyPresenceBadge(presenceBadge, presenceDetail, e.presence ?? options.presenceMap?.[e.id]);
+    presenceElements.set(e.id, { badge: presenceBadge, detail: presenceDetail });
+
+    if (e.status === "pending") {
+      const request = text("article", "device pending-device", "");
+      request.dataset.filters = e.status;
+      const review = text("button", "primary", "Review");
+      review.type = "button";
+      review.addEventListener("click", () => openApproval(e, suggestions));
+      const deny = text("button", "danger", "Deny");
+      deny.type = "button";
+      deny.addEventListener("click", () => revokeDevice(e));
+      const info = text("div", "device-main", "");
+      info.append(text("strong", "", e.label), text("div", "meta", "Pending approval"), presenceBadge);
+      request.append(info, review, deny);
+      host.append(request);
+      continue;
+    }
+    const row = text("details", "device-info", "");
+    row.name = "device-info";
+    row.dataset.filters = e.pendingRequests ? "active pending" : e.status;
+    const summary = text("summary", "device", "");
+    const title = text("span", "device-main", "");
+    title.append(text("strong", "", e.label));
+    if (e.status === "active" && Number.isInteger(e.activeGrants)) {
+      title.append(text("span", "grant-count", e.activeGrants
+        ? `${e.activeGrants} active grant${e.activeGrants === 1 ? "" : "s"}`
+        : "No tunnel access"));
+    }
+    title.append(presenceBadge);
+    summary.append(title, e.pendingRequests
+      ? text("span", "tag pending", `${e.pendingRequests} to review`)
+      : text("span", `tag ${e.status}`, e.status === "active" ? "Approved" : e.status));
+
+    row.append(summary);
+    const identity = text("details", "secondary identity", "");
+    identity.dataset.enrollment = e.id;
+    identity.open = expandedIdentities.has(e.id);
+    identity.append(
+      text("summary", "", "Device details"),
+      text("div", "meta", `Added ${new Date(e.createdAt * 1000).toLocaleDateString()} · ${e.id}`),
+      presenceDetail,
+      text("div", "device-phrase", `Verification phrase: ${e.verificationPhrase}`),
+    );
+    if (e.status === "active") {
+      const revoke = text("button", "danger", "Revoke device");
+      revoke.type = "button";
+      revoke.addEventListener("click", () => revokeDevice(e));
+      identity.append(revoke);
+      row.addEventListener("toggle", () => {
+        if (row.isConnected) return showAccess(row, e.id);
+      });
+      if (e.id === previous) restore = row;
+    } else {
+      identity.open = true;
+    }
+    row.append(identity);
+    host.append(row);
+  }
+  resetDevices();
+  if (restore) {
+    restore.open = true;
+    const nextSnapshot = enrollmentMetaById.get(previous);
+    const selectedChanged = !prevSnapshot || !nextSnapshot ||
+      prevSnapshot.revision !== nextSnapshot.revision ||
+      prevSnapshot.activeGrants !== nextSnapshot.activeGrants ||
+      prevSnapshot.pendingRequests !== nextSnapshot.pendingRequests;
+    if (options.fromSse && !selectedChanged) {
+      reattachAccess(restore);
+    } else {
+      await updateAccess(restore, previous);
+    }
+  } else {
+    detachAccess();
+  }
+}
+
 async function load() {
   const host = $("devices");
   const generation = ++overviewGeneration;
   $("refresh").disabled = true;
   $("workspace").ariaBusy = "true";
   try {
+    /** @type {import("./types").OverviewResponse} */
     const overview = await req("/owner/overview");
     if (generation !== overviewGeneration) return;
     /** @type {import("./types").Enrollment[]} */
@@ -1172,117 +1510,27 @@ async function load() {
       items.push(...page.items);
       next = page.nextPageToken;
     } while (next);
-    const previous = selectedDevice;
-    const expandedIdentities = new Set(Array.from(host.children, row => {
-      const identity = /** @type {HTMLDetailsElement | null} */ (row.lastElementChild);
-      return identity?.open ? identity.dataset.enrollment : undefined;
-    }));
+    enrollmentLabels = new Map(items.map((item) => [item.id, item.label]));
+    reservationsById = new Map(overview.reservations.map((item) => [item.requestId, item]));
+    /** @type {import("./types").TelemetrySnapshot | null} */
+    let metrics = null;
+    try {
+      metrics = await req("/owner/metrics");
+      if (generation !== overviewGeneration) return;
+    } catch (metricsError) {
+      if (!csrf) throw metricsError;
+    }
     if ($("notice").dataset.refreshError === "true") $("notice").hidden = true;
-    renderOverview(overview);
-    const reviewCount = items.filter(x => x.status === "pending" || (x.pendingRequests ?? 0) > 0).length;
-    $("pending-count").textContent = String(reviewCount);
-    $("filter-pending").dataset.attention = String(reviewCount > 0);
-    $("active-count").textContent = String(items.filter((x) => x.status === "active").length);
-    // Park the shared panel for this synchronous DOM swap. Preserve drafts
-    // only when the exact same active enrollment is still selected.
-    if (previous) $("workspace").append($("device-access"));
-    host.replaceChildren();
-    endpoints = suggestions;
-    loadedEnrollments = items.filter(item => item.status === "active");
-    if (!items.length) {
-      detachAccess();
-      resetDevices();
-      const empty = text("div", "empty empty-guide", "");
-      const cmdId = "login-cmd-snippet";
-      const snippet = text("div", "cmd-snippet", "");
-      const code = text("code", "", `carrothole login ${hostDomain()}`);
-      code.id = cmdId;
-      const wrap = text("span", "copy", "");
-      const copyBtn = text("button", "copy-button", "Copy command");
-      copyBtn.type = "button";
-      copyBtn.setAttribute?.("command", "--copy");
-      copyBtn.setAttribute?.("commandfor", cmdId);
-      const tip = text("span", "tip", "");
-      tip.setAttribute?.("role", "status");
-      wrap.append(copyBtn, tip);
-      snippet.append(code, wrap);
-      empty.append(
-        text("p", "", "No devices paired yet."),
-        snippet,
-        text("p", "meta", "1. Run this command on the device you want to connect. 2. Refresh this page to review and approve it."),
-      );
-      host.append(empty);
-      return;
+    if (metrics) latestMetrics = metrics;
+    renderOverview(overview, false);
+    if ($("activity-section").open) {
+      void activity.loadActivity();
     }
-    let restore;
-    // Keep requests visible above approved devices and retired identities.
-    /** @param {import("./types").Enrollment} item */
-    const rank = item => item.status === "pending" ? 0 : item.pendingRequests ? 1 : item.status === "active" ? 2 : 3;
-    for (const e of items.sort((a, b) => rank(a) - rank(b))) {
-      if (e.status === "pending") {
-        const request = text("article", "device pending-device", "");
-        request.dataset.filters = e.status;
-        const review = text("button", "primary", "Review");
-        review.type = "button";
-        review.addEventListener("click", () => openApproval(e, suggestions));
-        const deny = text("button", "danger", "Deny");
-        deny.type = "button";
-        deny.addEventListener("click", () => revokeDevice(e));
-        const info = text("div", "device-main", "");
-        info.append(text("strong", "", e.label), text("div", "meta", "Pending approval"));
-        request.append(info, review, deny);
-        host.append(request);
-        continue;
-      }
-      const row = text("details", "device-info", "");
-      row.name = "device-info";
-      row.dataset.filters = e.pendingRequests ? "active pending" : e.status;
-      const summary = text("summary", "device", "");
-      const title = text("span", "device-main", "");
-      title.append(text("strong", "", e.label));
-      if (e.status === "active" && Number.isInteger(e.activeGrants)) {
-        title.append(text("span", "grant-count", e.activeGrants
-          ? `${e.activeGrants} active grant${e.activeGrants === 1 ? "" : "s"}`
-          : "No tunnel access"));
-      }
-      summary.append(title, e.pendingRequests
-        ? text("span", "tag pending", `${e.pendingRequests} to review`)
-        : text("span", `tag ${e.status}`, e.status === "active" ? "Approved" : e.status));
-
-      row.append(summary);
-      const identity = text("details", "secondary identity", "");
-      identity.dataset.enrollment = e.id;
-      identity.open = expandedIdentities.has(e.id);
-      identity.append(
-        text("summary", "", "Device details"),
-        text("div", "meta", `Added ${new Date(e.createdAt * 1000).toLocaleDateString()} · ${e.id}`),
-        text("div", "device-phrase", `Verification phrase: ${e.verificationPhrase}`),
-      );
-      if (e.status === "active") {
-        const revoke = text("button", "danger", "Revoke device");
-        revoke.type = "button";
-        revoke.addEventListener("click", () => revokeDevice(e));
-        identity.append(revoke);
-        row.addEventListener("toggle", () => {
-          if (row.isConnected) return showAccess(row, e.id);
-        });
-        if (e.id === previous) restore = row;
-      } else {
-        identity.open = true;
-      }
-      row.append(identity);
-      host.append(row);
-    }
-    resetDevices();
-    if (restore) {
-      restore.open = true;
-      await updateAccess(restore, previous);
-    } else {
-      detachAccess();
-    }
+    await renderDevices(items, suggestions, { fromSse: false });
+    if (metrics) renderMetrics(metrics, { enrollmentLabels, reservationsById });
   } catch (e) {
     if (generation !== overviewGeneration) return;
-    if (loadedEnrollments.length || $("active-count").textContent !== "—") {
+    if (loadedEnrollments.length || $("active-count").textContent !== "-") {
       note("Refresh failed. Showing the previous snapshot. " + failureMessage(e), true);
       $("notice").dataset.refreshError = "true";
     } else {
@@ -1295,6 +1543,214 @@ async function load() {
     }
   }
 }
+
+/** @param {unknown} value
+ * @returns {value is string} */
+function isValidBase64Url(value) {
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length % 4 !== 1 &&
+    /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+/**
+ * @param {string | undefined} rpId
+ * @param {string | undefined} userId
+ * @param {import("./types").PasskeySummary[]} items
+ */
+async function syncAcceptedCredentials(rpId, userId, items) {
+  if (
+    typeof globalThis.PublicKeyCredential !== "function" ||
+    typeof globalThis.PublicKeyCredential.signalAllAcceptedCredentials !== "function"
+  ) {
+    return;
+  }
+  const ids = items.map((item) => item.id);
+  if (!rpId || !isValidBase64Url(userId) || !ids.every(isValidBase64Url)) {
+    console.warn("SignalAllAcceptedCredentials skipped: server rpId and valid Base64URL userId/credential IDs required.");
+    return;
+  }
+  try {
+    await globalThis.PublicKeyCredential.signalAllAcceptedCredentials({
+      rpId,
+      userId,
+      allAcceptedCredentialIds: ids,
+    });
+  } catch (error) {
+    console.warn("SignalAllAcceptedCredentials sync warning:", error);
+  }
+}
+
+/** @type {import("./types").PasskeyListResponse | null} */
+let loadedPasskeys = null;
+let passkeyGeneration = 0;
+async function loadPasskeys() {
+  const host = $("passkey-list");
+  const msg = $("passkeys-message");
+  const generation = ++passkeyGeneration;
+  try {
+    /** @type {import("./types").PasskeyListResponse} */
+    const data = await req("/owner/passkeys");
+    if (generation !== passkeyGeneration) return;
+    loadedPasskeys = data;
+    host.replaceChildren();
+    msg.textContent = data.items.length + " active passkey" + (data.items.length === 1 ? "" : "s") + ".";
+    for (const item of data.items) {
+      const row = text("article", "grant-item", "");
+      const details = text("div", "grant-item-details", "");
+      const titleLine = text("div", "", "");
+      const displayLabel = item.label || ("Passkey " + item.id.slice(0, 12) + "…");
+      titleLine.append(text("strong", "", displayLabel));
+      if (item.aaguid && item.aaguid !== ZERO_AAGUID) {
+        titleLine.append(text("span", "tag aaguid-badge", "AAGUID " + item.aaguid));
+      }
+      details.append(
+        titleLine,
+        text(
+          "span",
+          "meta",
+          "Added " + new Date(item.createdAt * 1000).toLocaleString() +
+            (item.lastUsedAt ? " · Last used " + new Date(item.lastUsedAt * 1000).toLocaleString() : ""),
+        ),
+      );
+      const remove = text("button", "danger", "Remove");
+      remove.type = "button";
+      remove.disabled = data.items.length <= 1;
+      remove.addEventListener("click", async () => {
+        if (!loadedPasskeys || loadedPasskeys.items.length <= 1) return;
+        remove.disabled = true;
+        try {
+          await removePasskey(item.id, item.digest, loadedPasskeys.revision, { request: req, getAssertion });
+          note("Passkey removed.");
+          await loadPasskeys();
+        } catch (e) {
+          note(failureMessage(e) || "Could not remove passkey.", true);
+          await loadPasskeys();
+        }
+      });
+
+      const renameBtn = text("button", "", "Rename");
+      renameBtn.type = "button";
+      const renameForm = text("form", "passkey-rename-form", "");
+      renameForm.hidden = true;
+      const renameInput = document.createElement("input");
+      renameInput.type = "text";
+      renameInput.maxLength = 64;
+      renameInput.required = true;
+      renameInput.setAttribute?.("aria-label", `New label for ${displayLabel}`);
+      const saveBtn = text("button", "primary", "Save");
+      saveBtn.type = "submit";
+      const cancelBtn = text("button", "", "Cancel");
+      cancelBtn.type = "button";
+      renameForm.append(renameInput, saveBtn, cancelBtn);
+      renameBtn.addEventListener("click", () => {
+        renameInput.value = item.label || "";
+        renameForm.hidden = false;
+        renameBtn.hidden = true;
+        renameInput.focus();
+      });
+      cancelBtn.addEventListener("click", () => {
+        renameForm.hidden = true;
+        renameBtn.hidden = false;
+      });
+      renameForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        let label;
+        try {
+          label = parseOptionalPasskeyLabel(renameInput.value);
+          if (!label) throw Error("Enter a label between 1 and 64 characters.");
+        } catch (e) {
+          note(failureMessage(e), true);
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          await req(`/owner/passkeys/${encodeURIComponent(item.id)}/label`, {
+            method: "POST",
+            body: JSON.stringify({ label }),
+          });
+          note("Passkey renamed.");
+          await loadPasskeys();
+        } catch (e) {
+          note(failureMessage(e) || "Could not rename passkey.", true);
+          saveBtn.disabled = false;
+        }
+      });
+
+      row.append(details, remove, renameBtn, renameForm);
+      host.append(row);
+    }
+    void syncAcceptedCredentials(data.rpId, data.userId, data.items);
+  } catch (e) {
+    if (generation !== passkeyGeneration) return;
+    msg.textContent = failureMessage(e) || "Could not load passkeys.";
+  }
+}
+async function addOwnerPasskey() {
+  const button = $("add-passkey-button");
+  const labelInput = $("add-passkey-label");
+  let label;
+  try {
+    label = parseOptionalPasskeyLabel(labelInput.value);
+  } catch (e) {
+    note(failureMessage(e), true);
+    return;
+  }
+  button.disabled = true;
+  try {
+    if (!loadedPasskeys) await loadPasskeys();
+    if (!loadedPasskeys) throw Error("Could not load passkeys.");
+    const options = await requestAddPasskeyOptions(
+      loadedPasskeys.digest,
+      loadedPasskeys.revision,
+      { request: req, getAssertion },
+    );
+    const body = await createPasskeyCredential(options);
+    await req("/owner/passkeys/add/finish", {
+      method: "POST",
+      body: JSON.stringify(label ? { ...body, label } : body),
+    });
+    labelInput.value = "";
+    note("Additional passkey registered.");
+    await loadPasskeys();
+  } catch (e) {
+    note(failureMessage(e) || "Could not add passkey.", true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+if (typeof document.addEventListener === "function") {
+  if ("CommandEvent" in globalThis) {
+    document.addEventListener(
+      "command",
+      (event) => {
+        const cmdEvent = /** @type {Event & {command?: string, source?: Element | null}} */ (event);
+        if (cmdEvent.command === "--copy" && cmdEvent.source && cmdEvent.target instanceof Element) {
+          void copyFromTarget(cmdEvent.source, cmdEvent.target);
+        }
+      },
+      true,
+    );
+  } else {
+    document.addEventListener("click", (event) => {
+      if (event.defaultPrevented) return;
+      const node = event.target;
+      if (!(node instanceof Element)) return;
+      const button = node.closest?.('button[command="--copy"]');
+      if (!button) return;
+      const targetId = button.getAttribute?.("commandfor");
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (target) void copyFromTarget(button, target);
+    });
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (events.handleVisibilityChange()) {
+      void load();
+    }
+  });
+}
+
 $("sign-in-button").addEventListener("click", signIn);
 $("grant-protocol").addEventListener("change", refreshGrantForm);
 for (
@@ -1333,79 +1789,9 @@ $("approval-dialog").addEventListener("cancel", (event) => {
 $("approval-cancel").addEventListener("click", () => {
   if (!approval?.committing) closeApproval();
 });
-/** @type {{revision: number, digest: string, items: {id: string, digest: string, createdAt: number, lastUsedAt: number | null}[]} | null} */
-let loadedPasskeys = null;
-let passkeyGeneration = 0;
-async function loadPasskeys() {
-  const host = $("passkey-list");
-  const msg = $("passkeys-message");
-  const generation = ++passkeyGeneration;
-  try {
-    /** @type {{revision: number, digest: string, items: {id: string, digest: string, createdAt: number, lastUsedAt: number | null}[]}} */
-    const data = await req("/owner/passkeys");
-    if (generation !== passkeyGeneration) return;
-    loadedPasskeys = data;
-    host.replaceChildren();
-    msg.textContent = data.items.length + " active passkey" + (data.items.length === 1 ? "" : "s") + ".";
-    for (const item of data.items) {
-      const row = text("article", "grant-item", "");
-      const details = text("div", "grant-item-details", "");
-      details.append(
-        text("strong", "", "Passkey " + item.id.slice(0, 12) + "…"),
-        text(
-          "span",
-          "meta",
-          "Added " + new Date(item.createdAt * 1000).toLocaleString() +
-            (item.lastUsedAt ? " · Last used " + new Date(item.lastUsedAt * 1000).toLocaleString() : ""),
-        ),
-      );
-      const remove = text("button", "danger", "Remove");
-      remove.type = "button";
-      remove.disabled = data.items.length <= 1;
-      remove.addEventListener("click", async () => {
-        if (!loadedPasskeys || loadedPasskeys.items.length <= 1) return;
-        remove.disabled = true;
-        try {
-          await removePasskey(item.id, item.digest, loadedPasskeys.revision, { request: req, getAssertion });
-          note("Passkey removed.");
-          await loadPasskeys();
-        } catch (e) {
-          note(failureMessage(e) || "Could not remove passkey.", true);
-          await loadPasskeys();
-        }
-      });
-      row.append(details, remove);
-      host.append(row);
-    }
-  } catch (e) {
-    if (generation !== passkeyGeneration) return;
-    msg.textContent = failureMessage(e) || "Could not load passkeys.";
-  }
-}
-async function addOwnerPasskey() {
-  const button = $("add-passkey-button");
-  button.disabled = true;
-  try {
-    if (!loadedPasskeys) await loadPasskeys();
-    if (!loadedPasskeys) throw Error("Could not load passkeys.");
-    const options = await requestAddPasskeyOptions(
-      loadedPasskeys.digest,
-      loadedPasskeys.revision,
-      { request: req, getAssertion },
-    );
-    const body = await createPasskeyCredential(options);
-    await req("/owner/passkeys/add/finish", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    note("Additional passkey registered.");
-    await loadPasskeys();
-  } catch (e) {
-    note(failureMessage(e) || "Could not add passkey.", true);
-  } finally {
-    button.disabled = false;
-  }
-}
+
+activity.bind();
+
 $("passkeys-section").addEventListener("toggle", () => {
   if ($("passkeys-section").open) void loadPasskeys();
 });

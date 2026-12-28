@@ -24,6 +24,12 @@ const BODY_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RenamePasskeyInput {
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct FinishInput {
     ceremony: String,
     assertion: AssertionInput,
@@ -55,6 +61,18 @@ fn reply(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         header::HeaderName::from_static("x-content-type-options"),
         header::HeaderValue::from_static("nosniff"),
     );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("x-frame-options"),
+        header::HeaderValue::from_static("DENY"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        header::HeaderValue::from_static("same-origin"),
+    );
     res
 }
 
@@ -64,6 +82,22 @@ fn no_content() -> Response<Full<Bytes>> {
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("x-frame-options"),
+        header::HeaderValue::from_static("DENY"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        header::HeaderValue::from_static("same-origin"),
     );
     res
 }
@@ -177,9 +211,34 @@ fn admission(
         .map(|mut l| l.admit(purpose, peer, now_ms))
     {
         Ok(Admission::Allowed) => Ok(()),
-        Ok(Admission::Limited) => Err(error(StatusCode::TOO_MANY_REQUESTS, "rate-limited")),
+        Ok(Admission::Limited) => {
+            let mut res = error(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+            Err(res)
+        }
         Err(_) => Err(error(StatusCode::INTERNAL_SERVER_ERROR, "internal")),
     }
+}
+
+pub(super) fn check_sec_fetch_site(req: &Request<Incoming>) -> Result<(), Response<Full<Bytes>>> {
+    let name = header::HeaderName::from_static("sec-fetch-site");
+    if req.headers().contains_key(&name) && has_single_header(req, name) != Some("same-origin") {
+        return Err(error(StatusCode::FORBIDDEN, "wrong-origin"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_optional_origin(
+    req: &Request<Incoming>,
+    expected: &str,
+) -> Result<(), Response<Full<Bytes>>> {
+    if req.headers().contains_key(header::ORIGIN)
+        && has_single_header(req, header::ORIGIN) != Some(expected)
+    {
+        return Err(error(StatusCode::FORBIDDEN, "wrong-origin"));
+    }
+    Ok(())
 }
 
 pub(super) fn owner_status(err: OwnerError) -> Response<Full<Bytes>> {
@@ -255,6 +314,25 @@ pub(super) async fn handle(
     let path = req.uri().path();
     if req.uri().query().is_some() || req.uri().authority().is_some() {
         return error(StatusCode::NOT_FOUND, "not-found");
+    }
+    if let Err(res) = check_sec_fetch_site(&req) {
+        return res;
+    }
+    if req.method() == Method::GET && path == "/api/v1/owner/bootstrap-status" {
+        if let Err(res) = check_optional_origin(&req, site.owner.relying_party().origin()) {
+            return res;
+        }
+        if !no_body(&req) {
+            return error(StatusCode::BAD_REQUEST, "invalid-request");
+        }
+        let authority = site.owner.clone();
+        return site
+            .database
+            .run(move |store| match authority.needs_first_passkey(store) {
+                Ok(needs) => reply(StatusCode::OK, json!({ "needsFirstPasskey": needs })),
+                Err(e) => owner_status(e),
+            })
+            .await;
     }
     if req.method() == Method::POST && path.starts_with("/api/v1/owner/passkeys/") {
         return first_passkey(site, peer, req).await;
@@ -358,6 +436,9 @@ pub(super) async fn handle(
     // Only the exact management origin may recover the in-memory CSRF
     // value. This does not grant write authority to a cookie-only request.
     if req.method() == Method::POST && path == "/api/v1/owner/sign-in/resume" {
+        if let Err(r) = admission(site, Purpose::OwnerSessionResume, peer) {
+            return r;
+        }
         if !no_body(&req) {
             return error(StatusCode::BAD_REQUEST, "invalid-request");
         }
@@ -413,7 +494,7 @@ pub(super) async fn handle(
         let Some(csrf) =
             has_single_header(&req, header::HeaderName::from_static("x-carrothole-csrf"))
         else {
-            return error(StatusCode::FORBIDDEN, "wrong-origin");
+            return error(StatusCode::FORBIDDEN, "csrf");
         };
         if !no_body(&req) {
             return error(StatusCode::BAD_REQUEST, "invalid-request");
@@ -451,6 +532,10 @@ pub(super) async fn handle(
                 if let Ok(cookie) = header::HeaderValue::from_str(&resume_cookie("", 0)) {
                     res.headers_mut().append(header::SET_COOKIE, cookie);
                 }
+                res.headers_mut().insert(
+                    header::HeaderName::from_static("clear-site-data"),
+                    header::HeaderValue::from_static("\"cookies\""),
+                );
                 res
             })
             .await;
@@ -472,12 +557,14 @@ struct NewPasskey {
     #[serde(rename = "clientDataJSON")]
     client_data_json: String,
     attestation_object: String,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 enum Setup {
     Start,
     Verify(CeremonyId, OfflineOwnerProof),
-    Finish(CeremonyId, crate::owner::Attestation),
+    Finish(CeremonyId, crate::owner::Attestation, Option<String>),
 }
 
 /// Registration is available only on a fresh credential set. No recovery,
@@ -506,7 +593,12 @@ async fn first_passkey(
                 return r;
             }
             let verify = path.ends_with("/options");
-            let Ok(body) = Limited::new(req.into_body(), MAX_BODY).collect().await else {
+            let Ok(Ok(body)) = timeout(
+                BODY_DEADLINE,
+                Limited::new(req.into_body(), MAX_BODY).collect(),
+            )
+            .await
+            else {
                 return invalid();
             };
             let bytes = body.to_bytes();
@@ -524,6 +616,13 @@ async fn first_passkey(
             } else {
                 let Ok(input) = serde_json::from_slice::<NewPasskey>(&bytes) else {
                     return invalid();
+                };
+                let label = match input.label.as_deref() {
+                    Some(raw) => match crate::owner::validate_passkey_label(raw) {
+                        Ok(valid) => Some(valid),
+                        Err(_) => return invalid(),
+                    },
+                    None => None,
                 };
                 let (
                     Some(id),
@@ -546,6 +645,7 @@ async fn first_passkey(
                         client_data_json,
                         attestation_object,
                     },
+                    label,
                 )
             }
         }
@@ -553,7 +653,8 @@ async fn first_passkey(
     };
 
     let owner = site.owner.clone();
-    site.database.run(move |store| {
+    let is_finish = matches!(action, Setup::Finish(..));
+    let response = site.database.run(move |store| {
         let Some(now)=now() else {return reject(500,"internal")};
 
         let (subject,revision)=match owner.credential_set(store){
@@ -579,14 +680,18 @@ async fn first_passkey(
                     "rpId":options.rp_id,"userId":URL_SAFE_NO_PAD.encode(options.user_id),"timeoutMs":options.timeout_ms,
                     "excludeCredentials":options.exclude_credentials.iter().map(|id|URL_SAFE_NO_PAD.encode(id)).collect::<Vec<_>>()}))
             }
-            Setup::Finish(id,attestation)=>{
-                match owner.finish_registration(store,None,&id,&attestation,now){
+            Setup::Finish(id,attestation,label)=>{
+                match owner.finish_registration_with_label(store,None,&id,&attestation,label.as_deref(),now){
                     Ok(_)=>no_content(),
                     Err(e)=>owner_status(e)
                 }
             }
         }
-    }).await
+    }).await;
+    if is_finish && response.status().is_success() {
+        site.metrics.notify_event();
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -627,7 +732,7 @@ fn creation_options_json(options: &crate::owner::CreationOptions) -> Value {
 }
 
 /// Authenticated team multi-passkey management: list, add (requires fresh passkey
-/// command authorization), and remove (refuses removing the last active passkey).
+/// command authorization), rename, and remove (refuses removing the last active passkey).
 pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Response<Full<Bytes>> {
     use super::enrollment::{error as reject, reply as answer};
     use crate::owner::OwnerAction;
@@ -636,16 +741,17 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
     if req.uri().query().is_some() || req.uri().authority().is_some() {
         return reject(404, "not-found");
     }
-    let Some(origin) = has_single_header(&req, header::ORIGIN).map(str::to_owned) else {
-        return reject(403, "wrong-origin");
-    };
-    if origin != site.owner.relying_party().origin() {
-        return reject(403, "wrong-origin");
+    if let Err(res) = check_sec_fetch_site(&req) {
+        return res;
     }
+    let expected_origin = site.owner.relying_party().origin();
     let cookie = cookie_token(&req);
     let authority = site.owner.clone();
 
     if method == Method::GET && path == "/api/v1/owner/passkeys" {
+        if let Err(res) = check_optional_origin(&req, expected_origin) {
+            return res;
+        }
         if !no_body(&req) {
             return reject(400, "invalid-request");
         }
@@ -677,12 +783,20 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
                             "digest": hex(c.digest.as_bytes()),
                             "createdAt": c.created_at,
                             "lastUsedAt": c.last_used_at,
+                            "label": c.label,
+                            "aaguid": c.aaguid,
                         })
                     })
                     .collect();
                 let mut res = answer(
                     200,
-                    json!({"revision": revision, "digest": hex(digest.as_bytes()), "items": items}),
+                    json!({
+                        "revision": revision,
+                        "digest": hex(digest.as_bytes()),
+                        "rpId": authority.relying_party().id(),
+                        "userId": URL_SAFE_NO_PAD.encode(authority.user_id()),
+                        "items": items
+                    }),
                 );
                 if let Some(rotated) = auth.rotated {
                     let rem = auth.session.expires_at().saturating_sub(now);
@@ -697,15 +811,26 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
             .await;
     }
 
+    let Some(origin) = has_single_header(&req, header::ORIGIN).map(str::to_owned) else {
+        return reject(403, "wrong-origin");
+    };
+    if origin != expected_origin {
+        return reject(403, "wrong-origin");
+    }
     if method != Method::POST || !json_body(&req) {
         return reject(400, "invalid-request");
     }
     let Some(csrf) = has_single_header(&req, header::HeaderName::from_static("x-carrothole-csrf"))
         .map(str::to_owned)
     else {
-        return reject(403, "wrong-origin");
+        return reject(403, "csrf");
     };
-    let Ok(body) = Limited::new(req.into_body(), MAX_BODY).collect().await else {
+    let Ok(Ok(body)) = timeout(
+        BODY_DEADLINE,
+        Limited::new(req.into_body(), MAX_BODY).collect(),
+    )
+    .await
+    else {
         return reject(400, "invalid-request");
     };
     let bytes = body.to_bytes();
@@ -783,6 +908,13 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
         let Ok(input) = serde_json::from_slice::<NewPasskey>(&bytes) else {
             return reject(400, "invalid-request");
         };
+        let label = match input.label.as_deref() {
+            Some(raw) => match crate::owner::validate_passkey_label(raw) {
+                Ok(valid) => Some(valid),
+                Err(_) => return reject(400, "invalid-request"),
+            },
+            None => None,
+        };
         let (Some(id), Some(credential_id), Some(client_data_json), Some(attestation_object)) = (
             CeremonyId::parse(&input.ceremony),
             decode(&input.credential_id, 1364),
@@ -796,7 +928,7 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
             client_data_json,
             attestation_object,
         };
-        return site
+        let response = site
             .database
             .run(move |store| {
                 let Some(now) = now() else {
@@ -813,11 +945,12 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
                     Ok(v) => v,
                     Err(e) => return owner_status(e),
                 };
-                match authority.finish_registration(
+                match authority.finish_registration_with_label(
                     store,
                     Some(&auth.session),
                     &id,
                     &attestation,
+                    label.as_deref(),
                     now,
                 ) {
                     Ok(_) => no_content_with_rotation(auth.rotated, auth.session.expires_at(), now),
@@ -825,6 +958,56 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
                 }
             })
             .await;
+        if response.status().is_success() {
+            site.metrics.notify_event();
+        }
+        return response;
+    }
+
+    if let Some(encoded_id) = path
+        .strip_prefix("/api/v1/owner/passkeys/")
+        .and_then(|s| s.strip_suffix("/label"))
+    {
+        let Some(target_id) = decode(encoded_id, 1364) else {
+            return reject(400, "invalid-request");
+        };
+        let Ok(input) = serde_json::from_slice::<RenamePasskeyInput>(&bytes) else {
+            return reject(400, "invalid-request");
+        };
+        let Ok(label) = crate::owner::validate_passkey_label(&input.label) else {
+            return reject(400, "invalid-request");
+        };
+        let response = site
+            .database
+            .run(move |store| {
+                let Some(now) = now() else {
+                    return reject(500, "internal");
+                };
+                let auth = match authority.authenticate_write(
+                    store,
+                    cookie.as_deref(),
+                    Some(&csrf),
+                    Some(&origin),
+                    now,
+                    &mut OsEntropy,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return owner_status(e),
+                };
+                match authority.rename_passkey(store, &auth.session, &target_id, &label, now) {
+                    Ok(()) => {
+                        no_content_with_rotation(auth.rotated, auth.session.expires_at(), now)
+                    }
+                    Err(OwnerError::UnknownCredential) => reject(404, "not-found"),
+                    Err(OwnerError::RevokedCredential) => reject(409, "conflict"),
+                    Err(e) => owner_status(e),
+                }
+            })
+            .await;
+        if response.status().is_success() {
+            site.metrics.notify_event();
+        }
+        return response;
     }
 
     if let Some(encoded_id) = path
@@ -850,7 +1033,7 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
             return reject(400, "invalid-request");
         }
         let expected_rev = input.expected_revision;
-        return site
+        let response = site
             .database
             .run(move |store| {
                 let Some(now) = now() else {
@@ -918,7 +1101,512 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
                 }
             })
             .await;
+        if response.status().is_success() {
+            site.metrics.notify_event();
+        }
+        return response;
     }
 
     reject(404, "not-found")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::server::Database;
+    use crate::identity::{
+        Entropy, EntropyUnavailable, HostIdentity, OwnerKeyCommitment, SEED_LEN, SystemClock,
+    };
+    use crate::owner::{CsrfToken, OwnerAuthority, RelyingParty, SessionToken};
+    use crate::session::SessionOwner;
+    use crate::store::open_host_state;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use http_body_util::{Empty, Full};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use rusqlite::params;
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    struct FixedEntropy(u8);
+    impl Entropy for FixedEntropy {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyUnavailable> {
+            buf.fill(self.0);
+            Ok(())
+        }
+    }
+
+    fn test_site(name: &str) -> (Arc<Management>, std::path::PathBuf, u64) {
+        let dir = std::env::temp_dir().join(format!(
+            "carrothole-owner-http-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = open_host_state(
+            &dir.join("state"),
+            &mut FixedEntropy(7),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let owner_key = HostIdentity::from_seed(&zeroize::Zeroizing::new([9; SEED_LEN])).unwrap();
+        let rp = RelyingParty::for_management_host("carrothole.example.com").unwrap();
+        let now = super::now().unwrap();
+        let (owner, _) = OwnerAuthority::bootstrap(
+            &mut state.store,
+            OwnerKeyCommitment::from_public_key(&owner_key.public_key()),
+            rp,
+            now,
+        )
+        .unwrap();
+        let database = Database::new(state.store);
+        let sessions = Arc::new(SessionOwner::new(
+            database.store.clone(),
+            Duration::from_secs(1),
+            Box::new(SystemClock),
+        ));
+        let reserved = crate::policy::Reserved::new(
+            crate::policy::Hostname::parse("example.com").unwrap(),
+            crate::policy::Hostname::parse("carrothole.example.com").unwrap(),
+            Default::default(),
+            Default::default(),
+        );
+        let site = Arc::new(Management {
+            metrics: Default::default(),
+            provision: None,
+            wss: None,
+            application: Default::default(),
+            application_enabled: false,
+            integrated: false,
+            activity: Default::default(),
+            websocket_hosts: Default::default(),
+            tcp_exposure: Default::default(),
+            udp_exposure: Default::default(),
+            udp: Default::default(),
+            route_jobs: Arc::new(tokio::sync::Semaphore::new(8)),
+            owner: Arc::new(owner),
+            readers: tokio::sync::Semaphore::new(8),
+            sse_subscribers: Arc::new(tokio::sync::Semaphore::new(8)),
+            pages: Default::default(),
+            route_pages: Default::default(),
+            identity: Arc::new(state.identity),
+            database,
+            sessions,
+            limiter: Mutex::new(crate::api::PreAuthLimiter::new()),
+            started: std::time::Instant::now(),
+            host: "carrothole.example.com".into(),
+            descriptor: Bytes::new(),
+            quic_discovery: None,
+            zone: "example.com".into(),
+            reserved,
+        });
+        (site, dir, now)
+    }
+
+    async fn call_owner(
+        site: Arc<Management>,
+        passkeys_route: bool,
+        req: Request<Full<Bytes>>,
+    ) -> (StatusCode, http::HeaderMap, Bytes) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let server_task = tokio::spawn(async move {
+            let service = service_fn(move |incoming: Request<Incoming>| {
+                let site = site.clone();
+                async move {
+                    let res = if passkeys_route {
+                        passkeys(&site, incoming).await
+                    } else {
+                        handle(&site, peer, incoming).await
+                    };
+                    Ok::<_, Infallible>(res)
+                }
+            });
+            let _ = http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let res = sender.send_request(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let _ = server_task.await;
+        let _ = conn_task.await;
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn bootstrap_status_passkeys_without_origin_rename_logout_and_resume_limit() {
+        let (site, dir, now) = test_site("endpoints");
+        let origin = "https://carrothole.example.com";
+
+        // 1. bootstrap-status starts true with security headers.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/owner/bootstrap-status")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, headers, body) = call_owner(site.clone(), false, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(
+            headers.get("cross-origin-resource-policy").unwrap(),
+            "same-origin"
+        );
+        let json_body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json_body, json!({"needsFirstPasskey": true}));
+
+        // Cross-site Sec-Fetch-Site is rejected on bootstrap-status.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/owner/bootstrap-status")
+            .header("sec-fetch-site", "cross-site")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            call_owner(site.clone(), false, req).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Seed active + revoked passkeys and an active owner session.
+        let active_id = vec![0x42u8; 24];
+        let revoked_id = vec![0x43u8; 24];
+        let pk = vec![0x24u8; 32];
+        let aaguid = [0x12u8; 16];
+        let token = SessionToken::parse(&"ab".repeat(32)).unwrap();
+        let csrf = CsrfToken::parse(&"cd".repeat(32)).unwrap();
+        site.database
+            .store
+            .lock()
+            .unwrap()
+            .transaction(|tx| {
+                let conn = tx.connection();
+                conn.execute(
+                    "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at, label, aaguid)
+                     VALUES (?1, -8, ?2, 0, 'active', ?3, 'Work Laptop', ?4)",
+                    params![active_id, pk, now as i64, aaguid.as_slice()],
+                )?;
+                conn.execute(
+                    "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at, revoked_at)
+                     VALUES (?1, -8, ?2, 0, 'revoked', ?3, ?3)",
+                    params![revoked_id, pk, now as i64],
+                )?;
+                conn.execute(
+                    "INSERT INTO owner_sessions (id, token_hash, csrf_hash, credential, created_at, last_seen, rotated_at, expires_at)
+                     VALUES (x'11111111111111111111111111111111', ?1, ?2, ?3, ?4, ?4, ?4, ?5)",
+                    params![
+                        token.digest().as_slice(),
+                        csrf.digest().as_slice(),
+                        active_id,
+                        now as i64,
+                        (now + 3600) as i64
+                    ],
+                )?;
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+
+        // 2. bootstrap-status flips to false once an active passkey exists.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/owner/bootstrap-status")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = call_owner(site.clone(), false, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"needsFirstPasskey": false})
+        );
+
+        let cookie = format!("{}={}", crate::owner::SESSION_COOKIE, token.expose());
+        let csrf_hex = csrf.expose();
+
+        // 3. GET /api/v1/owner/passkeys works WITHOUT Origin (CH-SEC-04) and returns label, aaguid, rpId, userId.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/owner/passkeys")
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, headers, body) = call_owner(site.clone(), true, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            headers.get("cross-origin-resource-policy").unwrap(),
+            "same-origin"
+        );
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["rpId"], "carrothole.example.com");
+        assert!(list["userId"].as_str().is_some());
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["label"], "Work Laptop");
+        assert_eq!(
+            list["items"][0]["aaguid"],
+            "12121212-1212-1212-1212-121212121212"
+        );
+
+        // Wrong Origin on GET /passkeys is rejected.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/owner/passkeys")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            call_owner(site.clone(), true, req).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. POST /api/v1/owner/passkeys/{id}/label renames active passkey, rejects invalid/unknown/revoked.
+        let enc_active = URL_SAFE_NO_PAD.encode(&active_id);
+        let enc_revoked = URL_SAFE_NO_PAD.encode(&revoked_id);
+        let enc_unknown = URL_SAFE_NO_PAD.encode([0x99u8; 24]);
+
+        let label_post = |id: &str, body_str: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/owner/passkeys/{id}/label"))
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header("x-carrothole-csrf", &csrf_hex)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body_str.len().to_string())
+                .body(Full::new(Bytes::from(body_str.to_owned())))
+                .unwrap()
+        };
+
+        let (status, _, _) = call_owner(
+            site.clone(),
+            true,
+            label_post(&enc_active, r#"{"label":"YubiKey 5"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        assert_eq!(
+            call_owner(
+                site.clone(),
+                true,
+                label_post(&enc_active, r#"{"label":"<script>"}"#),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call_owner(
+                site.clone(),
+                true,
+                label_post(&enc_unknown, r#"{"label":"Spare"}"#),
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call_owner(
+                site.clone(),
+                true,
+                label_post(&enc_revoked, r#"{"label":"Revoked"}"#),
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/owner/passkeys")
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (_, _, body) = call_owner(site.clone(), true, req).await;
+        let updated: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(updated["items"][0]["label"], "YubiKey 5");
+
+        // 5. POST /api/v1/owner/sign-in/resume enforces 30/min limit without exhausting OwnerCeremonyStart.
+        for _ in 0..30 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/owner/sign-in/resume")
+                .header(header::ORIGIN, origin)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            assert_eq!(
+                call_owner(site.clone(), false, req).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/owner/sign-in/resume")
+            .header(header::ORIGIN, origin)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, headers, _) = call_owner(site.clone(), false, req).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(header::RETRY_AFTER));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/owner/sign-in/challenges")
+            .header(header::ORIGIN, origin)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(call_owner(site.clone(), false, req).await.0, StatusCode::OK);
+
+        // 6. DELETE /api/v1/owner/session includes Clear-Site-Data: "cookies" and security headers.
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/owner/session")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .header("x-carrothole-csrf", &csrf_hex)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, headers, _) = call_owner(site.clone(), false, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(headers.get("clear-site-data").unwrap(), "\"cookies\"");
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(
+            headers.get("cross-origin-resource-policy").unwrap(),
+            "same-origin"
+        );
+
+        drop(site);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn missing_or_duplicate_csrf_returns_403_csrf_on_passkeys_and_session_delete() {
+        let (site, dir, now) = test_site("csrf-code");
+        let origin = "https://carrothole.example.com";
+        let active_id = vec![0x42u8; 24];
+        let pk = vec![0x24u8; 32];
+        let token = SessionToken::parse(&"ab".repeat(32)).unwrap();
+        let csrf = CsrfToken::parse(&"cd".repeat(32)).unwrap();
+        site.database
+            .store
+            .lock()
+            .unwrap()
+            .transaction(|tx| {
+                let conn = tx.connection();
+                conn.execute(
+                    "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at)
+                     VALUES (?1, -8, ?2, 0, 'active', ?3)",
+                    params![active_id, pk, now as i64],
+                )?;
+                conn.execute(
+                    "INSERT INTO owner_sessions (id, token_hash, csrf_hash, credential, created_at, last_seen, rotated_at, expires_at)
+                     VALUES (x'11111111111111111111111111111111', ?1, ?2, ?3, ?4, ?4, ?4, ?5)",
+                    params![
+                        token.digest().as_slice(),
+                        csrf.digest().as_slice(),
+                        active_id,
+                        now as i64,
+                        (now + 3600) as i64
+                    ],
+                )?;
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+
+        let cookie = format!("{}={}", crate::owner::SESSION_COOKIE, token.expose());
+        let enc_id = URL_SAFE_NO_PAD.encode(&active_id);
+        let body_str = "{}";
+
+        for uri in [
+            "/api/v1/owner/passkeys/add/options".to_owned(),
+            "/api/v1/owner/passkeys/add/finish".to_owned(),
+            format!("/api/v1/owner/passkeys/{enc_id}/label"),
+            format!("/api/v1/owner/passkeys/{enc_id}/remove"),
+        ] {
+            let missing_req = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body_str.len().to_string())
+                .body(Full::new(Bytes::from(body_str)))
+                .unwrap();
+            let (status, _, body) = call_owner(site.clone(), true, missing_req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["error"]["code"], "csrf");
+
+            let dup_req = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header("x-carrothole-csrf", csrf.expose())
+                .header("x-carrothole-csrf", csrf.expose())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body_str.len().to_string())
+                .body(Full::new(Bytes::from(body_str)))
+                .unwrap();
+            let (status, _, body) = call_owner(site.clone(), true, dup_req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["error"]["code"], "csrf");
+        }
+
+        let delete_missing = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/owner/session")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = call_owner(site.clone(), false, delete_missing).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "csrf");
+
+        let delete_dup = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/owner/session")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .header("x-carrothole-csrf", csrf.expose())
+            .header("x-carrothole-csrf", csrf.expose())
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = call_owner(site.clone(), false, delete_dup).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "csrf");
+
+        // Missing Origin still returns wrong-origin.
+        let missing_origin = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/owner/session")
+            .header(header::COOKIE, &cookie)
+            .header("x-carrothole-csrf", csrf.expose())
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = call_owner(site.clone(), false, missing_origin).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "wrong-origin");
+
+        drop(site);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Keep Empty unused warning away if needed; referenced in test helpers.
+    const _: fn() -> Empty<Bytes> = Empty::new;
 }

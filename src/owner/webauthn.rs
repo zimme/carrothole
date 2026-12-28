@@ -234,11 +234,18 @@ pub(crate) struct NewCredential {
     pub(crate) id: Vec<u8>,
     pub(crate) key: CredentialKey,
     pub(crate) sign_count: u32,
+    pub(crate) aaguid: [u8; 16],
+}
+
+struct AttestedCredential {
+    id: Vec<u8>,
+    key: CredentialKey,
+    aaguid: [u8; 16],
 }
 
 struct AuthenticatorData {
     sign_count: u32,
-    attested: Option<(Vec<u8>, CredentialKey)>,
+    attested: Option<AttestedCredential>,
 }
 
 pub(crate) fn base64url(bytes: &[u8]) -> String {
@@ -317,6 +324,8 @@ fn parse_authenticator_data(
         (true, true) => {
             // AAGUID (16) then a two-byte credential ID length.
             let header = rest.get(..18).ok_or(OwnerError::Malformed)?;
+            let mut aaguid = [0u8; 16];
+            aaguid.copy_from_slice(&header[..16]);
             let len = usize::from(u16::from_be_bytes([header[16], header[17]]));
             if !(MIN_CREDENTIAL_ID..=MAX_CREDENTIAL_ID).contains(&len) {
                 return Err(OwnerError::Malformed);
@@ -329,7 +338,7 @@ fn parse_authenticator_data(
             let (cose, used) = cbor::decode(rest).map_err(|_| OwnerError::Malformed)?;
             let key = cose_key(&cose)?;
             rest = &rest[used..];
-            Some((id, key))
+            Some(AttestedCredential { id, key, aaguid })
         }
         (false, false) => None,
         _ => return Err(OwnerError::Malformed),
@@ -409,14 +418,15 @@ pub(crate) fn verify_registration(
         return Err(OwnerError::Malformed);
     }
     let parsed = parse_authenticator_data(auth_data, rp, true)?;
-    let (id, key) = parsed.attested.ok_or(OwnerError::Malformed)?;
-    if id != attestation.credential_id {
+    let attested = parsed.attested.ok_or(OwnerError::Malformed)?;
+    if attested.id != attestation.credential_id {
         return Err(OwnerError::Malformed);
     }
     Ok(NewCredential {
-        id,
-        key,
+        id: attested.id,
+        key: attested.key,
         sign_count: parsed.sign_count,
+        aaguid: attested.aaguid,
     })
 }
 

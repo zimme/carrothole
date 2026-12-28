@@ -2129,7 +2129,7 @@ fn policy_survives_restart() {
     host.revoke_grant(&device, &ssh, NOW);
 
     host.restart();
-    assert_eq!(host.store().schema_version(), Ok(8));
+    assert_eq!(host.store().schema_version(), Ok(9));
     // Unchanged except for the enrollment revision it was read at.
     let reread = host.authorization(&web.id, NOW + 1).unwrap();
     assert_eq!(reread.policy_revision(), 4);
@@ -2194,7 +2194,7 @@ fn a_version_two_database_upgrades_with_zero_revisions() {
         .unwrap();
     }
     let store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(8));
+    assert_eq!(store.schema_version(), Ok(9));
     drop(store);
     let revision: i64 = raw(&path)
         .query_row("SELECT revision FROM enrollments", [], |r| r.get(0))
@@ -3847,4 +3847,169 @@ fn schema_v8_blocks_unauthorized_reservation_transfers() {
         ),
         "route reservation transfer requires matching active persistent HTTP replacement",
     );
+}
+
+#[test]
+fn stop_route_requires_exact_authorization_and_releases_without_violating_triggers() {
+    assert!(OwnerAction::ALL.contains(&OwnerAction::StopRoute));
+    assert_eq!(OwnerAction::StopRoute.as_str(), "route.stop");
+    assert_eq!(
+        OwnerAction::parse("route.stop"),
+        Some(OwnerAction::StopRoute)
+    );
+
+    let mut host = Host::new("stop-route");
+    let device = host.active_device(51);
+
+    // Grant 1: confirm HTTP route; Grant 2: automatic TCP route with reservation.
+    host.grant(
+        &device,
+        &http_grant("awaiting.example.com", Consent::Confirm),
+    )
+    .unwrap();
+    host.grant(&device, &tcp_grant(2250, 2250, Consent::Automatic))
+        .unwrap();
+
+    let awaiting = host
+        .request(
+            &device,
+            1,
+            http_route(Some("awaiting.example.com"), 3000),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(awaiting.status, RequestStatus::Awaiting);
+
+    let approved = host
+        .request(&device, 2, tcp_route(Some(2250), 22), NOW)
+        .unwrap();
+    assert_eq!(approved.status, RequestStatus::Approved);
+
+    // Attach a ready route_reservation to `approved` (testing trigger safety).
+    let db_path = host.database();
+    {
+        let conn = raw(&db_path);
+        // Temporarily open a separate connection? Store holds exclusive lock, so drop & reopen.
+        let _ = conn;
+    }
+    host.state = None;
+    {
+        let conn = raw(&db_path);
+        conn.execute(
+            "INSERT INTO route_reservations (request, protocol, public_port, persistent, state,
+                 session_generation, local_bound, ingress_verified, lease_expires_at)
+             VALUES (?1, 'tcp', 2250, 0, 'ready', 1, 1, 1, ?2)",
+            rusqlite::params![approved.id.as_bytes().as_slice(), (NOW + 60) as i64],
+        )
+        .unwrap();
+    }
+    host.restart();
+
+    let rev = host.revision(&device.enrollment);
+
+    // Wrong action (DenyRequest) cannot stop_route.
+    let wrong_action = host.command(OwnerAction::DenyRequest, approved.digest, rev, NOW);
+    assert_eq!(
+        host.store().stop_route(wrong_action, &approved.id, NOW),
+        Err(PolicyError::WrongAction)
+    );
+
+    // Wrong subject digest cannot stop_route.
+    let wrong_subject = host.command(OwnerAction::StopRoute, awaiting.digest, rev, NOW);
+    assert_eq!(
+        host.store().stop_route(wrong_subject, &approved.id, NOW),
+        Err(PolicyError::WrongSubject)
+    );
+
+    // Stale revision cannot stop_route.
+    let stale_rev = host.command(
+        OwnerAction::StopRoute,
+        approved.digest,
+        rev.saturating_sub(1),
+        NOW,
+    );
+    assert_eq!(
+        host.store().stop_route(stale_rev, &approved.id, NOW),
+        Err(PolicyError::StaleRevision)
+    );
+
+    // Revoked passkey signer cannot stop_route.
+    let mut passkey = Passkey::new(5);
+    let session = host.passkey_session(&mut passkey);
+    let revoked_signer_cmd = host.passkey_command(
+        &session,
+        &mut passkey,
+        OwnerAction::StopRoute,
+        approved.digest,
+        rev,
+    );
+    let _ = host.recover(NOW + 1);
+    assert_eq!(
+        host.store()
+            .stop_route(revoked_signer_cmd, &approved.id, NOW + 1),
+        Err(PolicyError::SignerRevoked)
+    );
+
+    // Stop the approved route with a valid command.
+    let stop_approved = host.command(OwnerAction::StopRoute, approved.digest, rev, NOW + 2);
+    let stopped = host
+        .store()
+        .stop_route(stop_approved, &approved.id, NOW + 2)
+        .unwrap();
+    assert_eq!(stopped.status, RequestStatus::Released);
+    assert_eq!(host.revision(&device.enrollment), rev + 1);
+    assert_eq!(
+        host.authorization(&approved.id, NOW + 2),
+        Err(PolicyError::AlreadyDecided)
+    );
+
+    // Cleanup work was queued via trigger; route_reservations row was NOT deleted.
+    let work = host.store().policy_work().unwrap();
+    assert!(work.iter().any(|w| w.kind == WorkKind::Cleanup
+        && w.request == Some(approved.id)
+        && w.revision == rev + 1));
+
+    // Stopping an already released route fails with AlreadyDecided.
+    let again = host.command(OwnerAction::StopRoute, approved.digest, rev + 1, NOW + 2);
+    assert_eq!(
+        host.store().stop_route(again, &approved.id, NOW + 2),
+        Err(PolicyError::AlreadyDecided)
+    );
+
+    // Stop an awaiting route: becomes Released (NOT Denied), advances revision, no cleanup queued.
+    let work_before = host.store().policy_work().unwrap().len();
+    let stop_awaiting = host.command(OwnerAction::StopRoute, awaiting.digest, rev + 1, NOW + 3);
+    let stopped_awaiting = host
+        .store()
+        .stop_route(stop_awaiting, &awaiting.id, NOW + 3)
+        .unwrap();
+    assert_eq!(stopped_awaiting.status, RequestStatus::Released);
+    assert_eq!(host.revision(&device.enrollment), rev + 2);
+    assert_eq!(host.store().policy_work().unwrap().len(), work_before);
+
+    // Audit records include 'route-stopped' for both stops, and reservation still exists in DB.
+    let reader = host.reader();
+    let audit = host.store().policy_audit(reader.owner()).unwrap();
+    assert_eq!(
+        audit.iter().filter(|a| a.event == "route-stopped").count(),
+        2
+    );
+    host.state = None;
+    let conn = raw(&db_path);
+    let res_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM route_reservations WHERE request = ?1)",
+            [approved.id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(res_exists);
+    let denied_flag: i64 = conn
+        .query_row(
+            "SELECT denied FROM route_requests WHERE id = ?1",
+            [awaiting.id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(denied_flag, 0);
 }

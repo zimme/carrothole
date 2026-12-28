@@ -31,6 +31,9 @@ pub(super) async fn serve<S: ReliableSession + 'static>(
         };
         let exchange = async {
             let command = commands::read::<_, Command>(&mut stream).await?;
+            if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                handle.touch(elapsed.as_secs());
+            }
             let reply = match command {
                 Command::AttachHttpV1 {
                     request,

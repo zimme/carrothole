@@ -382,6 +382,7 @@ pub mod connector;
 
 pub mod commands;
 mod ipc;
+pub mod service;
 pub use commands::{
     CommandOutcome, TunnelSummary, list_tunnels, submit, submit_and_wait, submit_structured,
 };

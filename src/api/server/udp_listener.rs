@@ -165,6 +165,9 @@ impl<S: ReliableSession + 'static> Runtime<S> {
             active.insert(id, Arc::downgrade(&entry));
         }
         let (cancel, mut token) = cancel_pair();
+        let cancel = Arc::new(cancel);
+        self.site.metrics.register_cancel(*auth.request(), &cancel);
+        self.site.metrics.notify_event();
         let (deadline, expires) = watch::channel(started + std::time::Duration::from_secs(seconds));
         let activity = self
             .site
@@ -174,7 +177,9 @@ impl<S: ReliableSession + 'static> Runtime<S> {
         let decision = auth.clone();
         let task = tokio::spawn(async move {
             let _guard = (entry, activity);
+            let site = runtime.site.clone();
             let Some(channel) = runtime.session.datagrams() else {
+                site.metrics.notify_event();
                 return;
             };
             let forwarding = async {
@@ -204,7 +209,16 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                                 runtime.site.metrics.udp_limit();
                                 continue;
                             }
-                            if let Ok(size) = socket.send_to(body,address).await { runtime.site.metrics.udp_forwarded(size); }
+                            if let Ok(size) = socket.send_to(body, address).await {
+                                runtime.site.metrics.udp_forwarded(size);
+                                runtime.site.metrics.record_udp_bytes(
+                                    id,
+                                    *decision.enrollment(),
+                                    0,
+                                    size as u64,
+                                    super::metrics::unix_now(),
+                                );
+                            }
                         },
                         result=socket.recv_from(&mut buf)=>{
                             let Ok((size,addr))=result else {return;};
@@ -223,14 +237,27 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                             let Some(peer)=peers.get_mut(&addr) else {continue;};
                             peer.last=Instant::now();
                             let key=Key {request:id,port,peer:peer.id};
-                            if let Some(bytes) = key.packet(&buf[..size]) && channel.send_datagram(bytes).is_ok() { peer.credit.received(size); runtime.site.metrics.udp_forwarded(size); }
+                            if let Some(bytes) = key.packet(&buf[..size])
+                                && channel.send_datagram(bytes).is_ok()
+                            {
+                                peer.credit.received(size);
+                                runtime.site.metrics.udp_forwarded(size);
+                                runtime.site.metrics.record_udp_bytes(
+                                    id,
+                                    *decision.enrollment(),
+                                    size as u64,
+                                    0,
+                                    super::metrics::unix_now(),
+                                );
+                            }
                         }
                     }
                 }
             };
             tokio::select! {biased; _=token.cancelled()=>{}, _=lease_ended(expires)=>{}, _=forwarding=>{}}
+            site.metrics.notify_event();
         });
-        routes.install(auth, Arc::new(cancel), deadline, task);
+        routes.install(auth, cancel, deadline, task);
         Some(seconds)
     }
 }

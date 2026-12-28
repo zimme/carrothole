@@ -52,6 +52,18 @@ pub(super) fn reply(status: u16, body: Value) -> Response<Full<Bytes>> {
         header::HeaderName::from_static("x-content-type-options"),
         header::HeaderValue::from_static("nosniff"),
     );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("x-frame-options"),
+        header::HeaderValue::from_static("DENY"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    res.headers_mut().insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        header::HeaderValue::from_static("same-origin"),
+    );
     res
 }
 
@@ -125,7 +137,8 @@ pub(super) async fn handle(
     };
 
     let host = site.identity.public_key();
-    site.database
+    let response = site
+        .database
         .run(move |store| {
             let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
                 return internal();
@@ -175,7 +188,11 @@ pub(super) async fn handle(
             };
             reply(if created { 201 } else { 200 }, render(&view))
         })
-        .await
+        .await;
+    if response.status() == http::StatusCode::CREATED {
+        site.metrics.notify_event();
+    }
+    response
 }
 
 pub(super) fn render(view: &crate::store::EnrollmentView) -> Value {

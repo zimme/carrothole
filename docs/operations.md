@@ -53,12 +53,25 @@ touching the offline owner key after initial bootstrap:
 - **Lost every passkey:** recover using the offline owner key following
   [owner bootstrap](rfcs/0002-owner-bootstrap.md).
 
+## Connector background service
+
+On client machines, `carrothole service` (`install`, `uninstall`, `status`) manages a
+user-scoped background service (`launchd` on macOS and `systemd --user` on Linux) for
+`carrothole connector` without storing secrets. See
+[connector service CLI](protocol.md#connector-service-cli) for flags and unit/plist
+details.
+
 ## Advanced: transport metrics and limits
 
-The host emits a JSON `TransportSample` every 60 seconds. Session counts, stream counts,
-and UDP associations are current gauges; remaining fields accumulate since startup.
-Close reasons use a fixed vocabulary (no viewer, origin, device, route ID, or raw error
-becomes a label).
+Host dashboard telemetry (`GET /api/v1/owner/metrics` and SSE `metrics`) is held
+**in memory** ("since host start / last 60m": uptime, request/byte counters, TTFB
+histograms, 60-minute ring buffer, and bounded per-tunnel/per-device breakdowns) and
+resets to zero on container restart or redeploy.
+
+The host also emits a JSON `TransportSample` every 60 seconds. Session counts, stream
+counts, and UDP associations are current gauges; remaining fields accumulate since
+startup. Close reasons use a fixed vocabulary (no viewer, origin, device, route ID, or
+raw error becomes a label).
 
 | Limit | Default |
 | --- | --- |

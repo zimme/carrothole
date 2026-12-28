@@ -102,6 +102,38 @@ export async function decideRoute(
 }
 
 /**
+ * Stop an awaiting or approved tunnel reservation using its immutable digest and enrollment revision.
+ * @param {import('./types').Reservation} reservation
+ * @param {import('./types').OwnerActions} actions
+ */
+export async function stopRoute(reservation, { request, getAssertion }) {
+  if (
+    !reservation.stoppable ||
+    typeof reservation.requestId !== "string" ||
+    !/^[0-9a-f]{64}$/.test(reservation.digest) ||
+    !Number.isSafeInteger(reservation.revision) ||
+    reservation.revision < 0
+  ) {
+    throw Error("Refresh tunnels before stopping this route.");
+  }
+  const authorization = await runSignedCommand({
+    request,
+    getAssertion,
+    action: "route.stop",
+    subject: reservation.digest,
+    expectedRevision: reservation.revision,
+    mismatchMessage: "Mismatched route stop challenge. No action was taken.",
+  });
+  return await request(
+    `/owner/route-requests/${encodeURIComponent(reservation.requestId)}/stop`,
+    {
+      method: "POST",
+      body: JSON.stringify(authorization),
+    },
+  );
+}
+
+/**
  * @param {import('./types').Enrollment} enrollment
  * @param {import('./types').GrantSpec[]} initialGrants
  * @param {import('./types').OwnerActions & { signal?: AbortSignal, beforeSubmit?: () => void, extendAccess?: boolean, trustedHttp?: import('./types').TrustedHttp }} actions

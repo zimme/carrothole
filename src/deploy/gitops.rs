@@ -301,6 +301,71 @@ fn try_open_browser(url: &str) {
     let _ = url;
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn is_loopback_host(host: &str, port: u16) -> bool {
+    host == format!("127.0.0.1:{port}") || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+}
+
+fn is_allowed_origin(origin: &str, host: &str, port: u16) -> bool {
+    is_loopback_host(host, port) && origin.eq_ignore_ascii_case(&format!("http://{host}"))
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn handoff_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
+        .header(
+            header::HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        )
+        .header(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        )
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(Full::new(body))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}
+
 /// One-shot loopback browser handoff so a private-repo GitHub PAT never touches
 /// AI chat, shell history, argv, or stdout.
 async fn read_token_browser(
@@ -308,6 +373,9 @@ async fn read_token_browser(
     open_browser: bool,
     ready_tx: Option<oneshot::Sender<String>>,
 ) -> Result<Zeroizing<String>, String> {
+    if !pat_url.starts_with("https://") {
+        return Err("PAT link must use https".to_owned());
+    }
     let nonce = random_hex_32()?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -344,42 +412,71 @@ async fn read_token_browser(
                 let expected_nonce = Arc::clone(&expected_nonce);
                 let pat_link = Arc::clone(&pat_link);
                 async move {
+                    let host_header = req
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let Some(host) = host_header.as_deref().filter(|h| is_loopback_host(h, port))
+                    else {
+                        return Ok::<_, hyper::Error>(handoff_response(
+                            StatusCode::FORBIDDEN,
+                            "text/plain; charset=utf-8",
+                            Bytes::from_static(b"invalid host"),
+                        ));
+                    };
                     let query = req.uri().query().unwrap_or_default();
                     let matches_nonce = query
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("nonce="))
-                        .is_some_and(|n| n == expected_nonce.as_str());
+                        .is_some_and(|n| {
+                            constant_time_eq(n.as_bytes(), expected_nonce.as_str().as_bytes())
+                        });
                     if !matches_nonce {
-                        return Ok::<_, hyper::Error>(
-                            Response::builder()
-                                .status(StatusCode::FORBIDDEN)
-                                .body(Full::new(Bytes::from_static(b"invalid nonce")))
-                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-                        );
+                        return Ok(handoff_response(
+                            StatusCode::FORBIDDEN,
+                            "text/plain; charset=utf-8",
+                            Bytes::from_static(b"invalid nonce"),
+                        ));
                     }
                     if req.method() == Method::GET && req.uri().path() == "/setup" {
+                        let escaped_pat = html_escape(&pat_link);
+                        let escaped_nonce = html_escape(expected_nonce.as_str());
                         let html = format!(
-                            "<!doctype html><html><body style=\"font-family:system-ui;max-width:520px;margin:48px auto\"><h2>Carrothole GitOps Token</h2><p>1. <a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">Open pre-filled GitHub token page</a>, select only your deployment repo, and generate the token.</p><p>2. Paste it below. It goes directly into Bunny encrypted secrets and never touches AI chat or logs.</p><form method=\"POST\" action=\"/submit?nonce={}\"><input type=\"password\" name=\"token\" required placeholder=\"github_pat_...\" style=\"width:100%;padding:8px\"/><button type=\"submit\" style=\"margin-top:12px;padding:8px 16px\">Save to Bunny</button></form></body></html>",
-                            pat_link,
-                            expected_nonce.as_str()
+                            "<!doctype html><html><body style=\"font-family:system-ui;max-width:520px;margin:48px auto\"><h2>Carrothole GitOps Token</h2><p>1. <a href=\"{escaped_pat}\" target=\"_blank\" rel=\"noreferrer\">Open pre-filled GitHub token page</a>, select only your deployment repo, and generate the token.</p><p>2. Paste it below. It goes directly into Bunny encrypted secrets and never touches AI chat or logs.</p><form method=\"POST\" action=\"/submit?nonce={escaped_nonce}\"><input type=\"password\" name=\"token\" required placeholder=\"github_pat_...\" style=\"width:100%;padding:8px\"/><button type=\"submit\" style=\"margin-top:12px;padding:8px 16px\">Save to Bunny</button></form></body></html>",
                         );
-                        return Ok(Response::builder()
-                            .status(StatusCode::OK)
-                            .header(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("text/html; charset=utf-8"),
-                            )
-                            .body(Full::new(Bytes::from(html)))
-                            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+                        return Ok(handoff_response(
+                            StatusCode::OK,
+                            "text/html; charset=utf-8",
+                            Bytes::from(html),
+                        ));
                     }
                     if req.method() == Method::POST && req.uri().path() == "/submit" {
+                        let origin_ok = req
+                            .headers()
+                            .get(header::ORIGIN)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|origin| is_allowed_origin(origin, host, port));
+                        let fetch_site_ok = req
+                            .headers()
+                            .get("sec-fetch-site")
+                            .and_then(|v| v.to_str().ok())
+                            .is_none_or(|v| v.eq_ignore_ascii_case("same-origin"));
+                        if !origin_ok || !fetch_site_ok {
+                            return Ok(handoff_response(
+                                StatusCode::FORBIDDEN,
+                                "text/plain; charset=utf-8",
+                                Bytes::from_static(b"invalid origin"),
+                            ));
+                        }
                         let body = match Limited::new(req.into_body(), 2048).collect().await {
                             Ok(collected) => collected.to_bytes(),
                             Err(_) => {
-                                return Ok(Response::builder()
-                                    .status(StatusCode::BAD_REQUEST)
-                                    .body(Full::new(Bytes::from_static(b"body too large")))
-                                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+                                return Ok(handoff_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "text/plain; charset=utf-8",
+                                    Bytes::from_static(b"body too large"),
+                                ));
                             }
                         };
                         let text = String::from_utf8_lossy(&body);
@@ -389,32 +486,33 @@ async fn read_token_browser(
                             .unwrap_or_default();
                         let decoded = url_decode(raw_tok);
                         if !is_valid_github_token(&decoded) {
-                            return Ok(Response::builder()
-                                .status(StatusCode::BAD_REQUEST)
-                                .body(Full::new(Bytes::from_static(
-                                    b"invalid GitHub token format",
-                                )))
-                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+                            return Ok(handoff_response(
+                                StatusCode::BAD_REQUEST,
+                                "text/plain; charset=utf-8",
+                                Bytes::from_static(b"invalid GitHub token format"),
+                            ));
                         }
                         if let Some(sender) = tx.lock().await.take() {
                             let _ = sender.send(decoded);
                         }
-                        return Ok(Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))
-                            .body(Full::new(Bytes::from_static(
+                        return Ok(handoff_response(
+                            StatusCode::OK,
+                            "text/html; charset=utf-8",
+                            Bytes::from_static(
                                 b"<!doctype html><html><body style=\"font-family:system-ui;max-width:520px;margin:48px auto\"><h2>Saved</h2><p>The token was sent directly to Bunny encrypted Edge Script secrets. You can close this tab.</p></body></html>",
-                            )))
-                            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+                            ),
+                        ));
                     }
-                    Ok(Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(Full::new(Bytes::from_static(b"not found")))
-                        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))))
+                    Ok(handoff_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        Bytes::from_static(b"not found"),
+                    ))
                 }
             });
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
             });
@@ -789,7 +887,7 @@ mod tests {
         let addr = origin.strip_prefix("http://").unwrap();
         let synthetic = format!("{}_{}", "github_pat", "Z".repeat(24));
 
-        // Verify GET /setup serves the HTML form.
+        // Verify GET /setup serves the HTML form with security headers.
         let mut get_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let get_req = format!(
             "GET /setup?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -801,13 +899,63 @@ mod tests {
         tokio::io::AsyncReadExt::read_to_end(&mut get_stream, &mut get_resp)
             .await
             .unwrap();
-        assert!(String::from_utf8_lossy(&get_resp).contains("200 OK"));
+        let get_text = String::from_utf8_lossy(&get_resp);
+        assert!(get_text.contains("200 OK"));
+        let get_lower = get_text.to_ascii_lowercase();
+        assert!(get_lower.contains("x-frame-options: deny"));
+        assert!(get_lower.contains("x-content-type-options: nosniff"));
+        assert!(get_lower.contains("cache-control: no-store"));
+        assert!(get_lower.contains("content-security-policy:"));
 
-        // Verify POST /submit returns the token cleanly without nested runtime panic.
+        // Verify non-loopback Host (DNS rebinding) is rejected.
+        let mut rebind_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let rebind_req = format!(
+            "GET /setup?nonce={nonce} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut rebind_stream, rebind_req.as_bytes())
+            .await
+            .unwrap();
+        let mut rebind_resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut rebind_stream, &mut rebind_resp)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&rebind_resp).contains("403 Forbidden"));
+
+        // Verify wrong nonce is rejected.
+        let mut bad_nonce_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let bad_nonce_req =
+            format!("GET /setup?nonce=0000 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        tokio::io::AsyncWriteExt::write_all(&mut bad_nonce_stream, bad_nonce_req.as_bytes())
+            .await
+            .unwrap();
+        let mut bad_nonce_resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut bad_nonce_stream, &mut bad_nonce_resp)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bad_nonce_resp).contains("403 Forbidden"));
+
+        // Verify POST /submit rejects missing or cross-origin Origin.
         let body = format!("token={synthetic}");
+        for bad_origin_headers in [String::new(), "Origin: https://evil.example\r\n".to_owned()] {
+            let mut bad_post = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let bad_req = format!(
+                "POST /submit?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\n{bad_origin_headers}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut bad_post, bad_req.as_bytes())
+                .await
+                .unwrap();
+            let mut bad_resp = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut bad_post, &mut bad_resp)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bad_resp).contains("403 Forbidden"));
+        }
+
+        // Verify POST /submit with valid Host and Origin returns the token cleanly.
         let mut post_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let post_req = format!(
-            "POST /submit?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /submit?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         tokio::io::AsyncWriteExt::write_all(&mut post_stream, post_req.as_bytes())
@@ -817,9 +965,26 @@ mod tests {
         tokio::io::AsyncReadExt::read_to_end(&mut post_stream, &mut post_resp)
             .await
             .unwrap();
-        assert!(String::from_utf8_lossy(&post_resp).contains("200 OK"));
+        let post_text = String::from_utf8_lossy(&post_resp);
+        assert!(post_text.contains("200 OK"));
+        assert!(
+            post_text
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
 
         let captured = server_task.await.unwrap().unwrap();
         assert_eq!(captured.as_str(), synthetic);
+    }
+
+    #[test]
+    fn html_escape_and_constant_time_eq_work() {
+        assert_eq!(
+            html_escape("https://example.com/?a=1&b=\"<x>'"),
+            "https://example.com/?a=1&amp;b=&quot;&lt;x&gt;&#39;"
+        );
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }

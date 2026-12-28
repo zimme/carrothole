@@ -125,6 +125,65 @@ impl Store {
         })
     }
 
+    /// Owner stop of an open (awaiting or approved) route request. Advances the
+    /// enrollment revision, appends `'route-stopped'` audit, and sets `status = 'released'`
+    /// without deleting `route_reservations` or modifying `denied`. Approved requests
+    /// automatically queue cleanup work via the schema trigger.
+    pub fn stop_route(
+        &mut self,
+        command: VerifiedOwnerCommand,
+        request: &RequestId,
+        now: u64,
+    ) -> Result<RouteRequestView, PolicyError> {
+        let now_sql = sql_time(now)?;
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            begin(conn, now_sql)?;
+            let view = load_request(conn, request, now)?;
+            let e = load_enrollment(conn, &view.enrollment)?;
+            authorize(
+                tx,
+                &command,
+                OwnerAction::StopRoute,
+                &view.digest,
+                e.revision,
+            )?;
+            match e.status.as_str() {
+                "active" => {}
+                "revoked" => return Err(PolicyError::Revoked),
+                _ => return Err(PolicyError::NotActive),
+            }
+            match view.status {
+                RequestStatus::Awaiting | RequestStatus::Approved => {}
+                RequestStatus::Released | RequestStatus::Denied => {
+                    return Err(PolicyError::AlreadyDecided);
+                }
+                RequestStatus::Expired => return Err(PolicyError::Expired),
+                RequestStatus::Revoked => return Err(PolicyError::Revoked),
+            }
+            let revision = e.revision + 1;
+            advance(conn, &view.enrollment)?;
+            let updated = conn.execute(
+                "UPDATE route_requests SET status = 'released'
+                 WHERE id = ?1 AND status IN ('awaiting', 'approved')",
+                [request.as_bytes().as_slice()],
+            )?;
+            if updated != 1 {
+                return Err(PolicyError::AlreadyDecided);
+            }
+            owner_audit(
+                conn,
+                now,
+                "route-stopped",
+                &command,
+                &view.enrollment,
+                Some(&view.digest),
+                revision,
+            )?;
+            load_request(conn, request, now)
+        })
+    }
+
     // ---- Device requests ----
 
     /// A device asks for one exact route. `device` must be the key A05 authenticated

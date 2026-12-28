@@ -27,7 +27,8 @@ The command handles everything in one leak-free pass:
   `carrothole.json`.
 - Creates or updates the Bunny DNS zone (when `manage_dns` is `true`), Magic
   Containers app, and hardened management/application Pull Zones (no cache, no retries,
-  legacy TLS 1.0/1.1 disabled, WebSockets on management only).
+  legacy TLS 1.0/1.1 disabled, WebSockets on management and conditionally on
+  application when `websocket_hosts` is non-empty).
 - Mints a resource-pinned scoped Bunny API key and random webhook secret strictly in
   memory, deploys the pull-based Bunny Edge Script reconciler, stores both values in
   Bunny's encrypted write-only Edge Script secrets, and registers the GitHub webhook.
@@ -50,19 +51,24 @@ Pass `--public-repo` for public deployment repositories (no GitHub read token ne
    back into the dashboard to register your passkey.
 4. Click **Continue with passkey** to sign in.
 5. Run `carrothole login <domain>`, approve the device in the dashboard, start
-   `carrothole connector`, and expose a service (for example `carrothole http 3000`).
+   `carrothole connector` (or install it persistently with `carrothole service install`),
+   and expose a service (for example `carrothole http 3000`).
 
 ## Day 1+ changes (declarative GitOps)
 
 1. Edit `carrothole.json` (version, `image_digest`, `channel`, `application_hostnames`,
-   or `provisioning`).
+   `websocket_hosts`, or `provisioning`). Set `websocket_hosts` to the exact subset of
+   `application_hostnames` (up to 128 entries) that require viewer WebSocket upgrades.
 2. Open a pull request. The secret-free `Check deployment` workflow verifies the release
    manifest with `carrothole --validate carrothole.json`.
 3. Merge and push a CalVer tag (recommended, for example `2026.12.27` or
    `2026.12.27.1`; SemVer tags are also accepted) or publish a matching GitHub
-   Release. Bunny's Edge Script verifies the webhook HMAC, fetches `carrothole.json` at
-   that exact tag, validates every invariant, and converges Bunny. Set optional
-   `gitops.tag_prefix` only if you want a custom prefix such as `prod-`.
+   Release. Bunny's Edge Script verifies the webhook HMAC and isolate-local delivery ID,
+   fetches `carrothole.json` at the tag's immutable commit SHA (`payload.after` on tag
+   pushes, or the resolved release tag commit SHA), validates every invariant, converges
+   Bunny, and prunes removed custom Pull Zone hostnames (certificates first) and
+   orphaned `carrothole-managed` CNAMEs while protecting worker-owned zones/records. Set
+   optional `gitops.tag_prefix` only if you want a custom prefix such as `prod-`.
 
 To run the same reconciler manually instead of using the webhook:
 

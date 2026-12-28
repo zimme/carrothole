@@ -40,6 +40,41 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024 * 1024;
 type BoxError = Box<dyn Error + Send + Sync>;
 pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 
+#[derive(Clone)]
+pub(crate) struct RequestBytesIn(pub(crate) std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+struct CountedIncoming {
+    inner: Incoming,
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Body for CountedIncoming {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let result = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = result
+            && let Some(data) = frame.data_ref()
+        {
+            self.counter
+                .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// A validated public hostname and the fixed origin endpoint for its route.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpRoute {
@@ -255,12 +290,24 @@ where
     let is_head = request.method() == Method::HEAD;
     // Preserve the validated origin-form target. The low-level HTTP/1 sender
     // writes the URI verbatim and the next hop rejects absolute-form requests.
+    let bytes_in_counter = request
+        .extensions()
+        .get::<RequestBytesIn>()
+        .map(|ext| ext.0.clone());
     let (parts, incoming) = request.into_parts();
-    let body = Limited::new(
-        incoming,
-        usize::try_from(limits.body_bytes).map_err(|_| HttpError::RequestTooLarge)?,
-    )
-    .boxed_unsync();
+    let limit = usize::try_from(limits.body_bytes).map_err(|_| HttpError::RequestTooLarge)?;
+    let body = if let Some(counter) = bytes_in_counter {
+        Limited::new(
+            CountedIncoming {
+                inner: incoming,
+                counter,
+            },
+            limit,
+        )
+        .boxed_unsync()
+    } else {
+        Limited::new(incoming, limit).boxed_unsync()
+    };
     let outgoing = Request::from_parts(parts, body);
     let origin_io = tokio::select! {
         biased;
@@ -584,8 +631,16 @@ fn is_internal_or_forwarding(name: &HeaderName) -> bool {
     let name = name.as_str();
     name.starts_with("x-carrothole-")
         || name.starts_with("x-forwarded-")
-        || name == "forwarded"
-        || name == "x-real-ip"
+        || matches!(
+            name,
+            "forwarded"
+                | "x-real-ip"
+                | "true-client-ip"
+                | "cf-connecting-ip"
+                | "x-client-ip"
+                | "x-originating-ip"
+                | "via"
+        )
 }
 
 pub(crate) fn empty_response(status: StatusCode) -> Response<ProxyBody> {
@@ -732,5 +787,73 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
             }
             result => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_request_headers_strips_proxy_spoofing_and_via() {
+        let mut headers = HeaderMap::new();
+        for (name, val) in [
+            ("host", "api.example.test"),
+            ("true-client-ip", "203.0.113.10"),
+            ("cf-connecting-ip", "203.0.113.11"),
+            ("x-client-ip", "203.0.113.12"),
+            ("x-originating-ip", "203.0.113.13"),
+            ("via", "1.1 edge-proxy"),
+            ("x-real-ip", "203.0.113.14"),
+            ("forwarded", "for=203.0.113.15"),
+            ("x-forwarded-for", "203.0.113.16"),
+            ("x-carrothole-internal", "secret"),
+            ("x-app-header", "keep-me"),
+        ] {
+            if let (Ok(n), Ok(v)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(val),
+            ) {
+                headers.insert(n, v);
+            }
+        }
+        let origin = Origin {
+            scheme: OriginScheme::Http,
+            host: "127.0.0.1".into(),
+            port: 8080,
+        };
+        assert!(sanitize_request_headers(&mut headers, "api.example.test", &origin).is_ok());
+        for stripped in [
+            "true-client-ip",
+            "cf-connecting-ip",
+            "x-client-ip",
+            "x-originating-ip",
+            "via",
+            "x-real-ip",
+            "forwarded",
+            "x-forwarded-for",
+            "x-carrothole-internal",
+        ] {
+            assert!(
+                !headers.contains_key(stripped),
+                "header not stripped: {stripped}"
+            );
+        }
+        assert_eq!(
+            headers.get("x-app-header").and_then(|v| v.to_str().ok()),
+            Some("keep-me")
+        );
+        assert_eq!(
+            headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok()),
+            Some("api.example.test")
+        );
+        assert_eq!(
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok()),
+            Some("https")
+        );
     }
 }

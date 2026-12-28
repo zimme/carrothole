@@ -27,6 +27,10 @@ jobs:
             cfg=carrothole.json
           fi
           version=$(jq -er '.version' "$cfg")
+          if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.0(-rc\.[1-9][0-9]*)?$'; then
+            echo "Invalid version in $cfg: $version" >&2
+            exit 1
+          fi
           curl -fsSL "https://raw.githubusercontent.com/zimme/carrothole/$version/scripts/install.sh" | CARROTHOLE_VERSION="$version" CARROTHOLE_VERIFY_ATTESTATION=1 sh
           echo "CARROTHOLE_CONFIG=$cfg" >> "$GITHUB_ENV"
       - name: Validate manifest

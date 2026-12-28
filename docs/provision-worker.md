@@ -16,10 +16,11 @@ and `PullZone.Read` and `PullZone.Update` on the application Pull Zone. These pe
 still cover each selected resource in full. Keep the management Pull Zone and parent DNS
 zone outside the worker key's scope.
 
-For the deployment template, manage the parent records and delegation outside the
-Terraform root by leaving `dns_zone_domain` unset. Set `worker_dns_zone_domain` and
-`worker_dns_zone_id` to record the separate delegated zone. The template's Bunny DNS
-configuration rejects a worker zone nested inside a Terraform-managed DNS zone.
+For declarative deployments (`carrothole.json`), manage parent records and child zone
+delegation outside Bunny DNS by setting `"manage_dns": false` and configuring
+`provisioning.mode = "worker"`, `worker_dns_zone_domain`, and `provision_public_key`
+(or if `"manage_dns": true`, `worker_dns_zone_domain` must be a non-reserved direct
+child of `domain` so GitOps pruning protects the delegated worker zone).
 
 Install `bunny`, `curl` and `dig` on the worker's trusted PATH. Build the matching worker
 from the repository with `cargo build --locked --release --bin carrothole-provision`.

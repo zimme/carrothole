@@ -5,8 +5,8 @@ UDP services for developer webhooks, homelab access, or enterprise backends with
 public IP addresses.
 
 Most users start by deploying their own Carrothole host from a **separate private
-deployment repository** (built from the released `carrothole-deployment.tar.gz`
-template), then install the CLI on developer machines or sidecars to expose services.
+deployment repository** scaffolded with `carrothole --initial-setup`, then install the
+CLI on developer machines or sidecars to expose services.
 
 ## Quick start with AI
 
@@ -52,17 +52,19 @@ carrothole --initial-setup \
 ```
 
 This creates `carrothole.json` (your entire declarative host config: domain, region,
-pinned release version/digest, channel, owner public key commitment, and application
-hostnames), converges your Bunny Magic Containers app, hardened Pull Zones, and DNS
-records, and sets up a pull-based Bunny Edge Script GitOps reconciler with zero Bunny
-API keys in GitHub and zero Terraform/OpenTofu required. See
+pinned release version/digest, channel, owner public key commitment, application
+hostnames, and optional `websocket_hosts`), converges your Bunny Magic Containers app,
+hardened Pull Zones, and DNS records, and sets up a pull-based Bunny Edge Script GitOps
+reconciler with zero Bunny API keys in GitHub and zero Terraform/OpenTofu required. See
 [`templates/bunny-deployment/README.md`](templates/bunny-deployment/README.md) and
 [owner bootstrap](docs/rfcs/0002-owner-bootstrap.md).
 
 > **DNS note:** Bunny nameservers (and a Bunny DNS zone) are enabled by default
 > (`manage_dns: true`) and required for automatic dynamic hostname provisioning. External
 > DNS works by setting `"manage_dns": false` in `carrothole.json` and pointing CNAME or
-> ALIAS records to the two Bunny Pull Zone hostnames (`*.b-cdn.net`).
+> ALIAS records to the two Bunny Pull Zone hostnames (`*.b-cdn.net`). Set
+> `websocket_hosts` to an optional subset of `application_hostnames` (up to 128) to
+> enable viewer WebSockets on those exact routes and on the application Pull Zone.
 
 ### 2. Install the CLI
 
@@ -127,14 +129,27 @@ and choose an access preset before confirming with a passkey:
   adjust limits, or approve the identity alone.
 
 Teams can manage multiple owner passkeys in the dashboard under **Owner passkeys** (see
-[team passkey management](docs/operations.md#team-passkey-management)).
+[team passkey management](docs/operations.md#team-passkey-management)). The dashboard
+streams live device, reservation, presence, and telemetry updates over authenticated
+Server-Sent Events, supports **System / Dark / Light** theme cycling, and displays
+in-memory host metrics ("since host start / last 60m", resetting to zero on container
+restart or redeploy).
 
-Start the connector (auto-selects QUIC when reachable, otherwise falls back to WSS; pass
-`--wss` or `--quic` to force one):
+Start the connector in the foreground (auto-selects QUIC when reachable, otherwise falls
+back to WSS; pass `--wss` or `--quic` to force one):
 
 ```sh
 carrothole status
 carrothole connector
+```
+
+Or install it as a user-scoped background service (`launchd` on macOS, `systemd --user`
+on Linux):
+
+```sh
+carrothole service install [--state-dir <path>] [--transport auto|quic|wss]
+carrothole service status
+carrothole service uninstall
 ```
 
 In another terminal:

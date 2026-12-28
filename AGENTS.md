@@ -61,8 +61,10 @@ Link behavior evidence when completing work.
 - Strip internal, hop-by-hop, and spoofable forwarding headers. Never log secrets.
 - Never request credentials in an agent-controlled conversation or command. Pause while
   a human uses the dashboard or a private interactive terminal.
-- Do not add Edge Scripting or Bunny Database: neither supplies documented affinity for
-  the process holding the live connector session. Do not use mutable action references.
+- Do not move the tunnel data plane or live session host onto Edge Scripting or Bunny
+  Database: neither supplies documented affinity for the process holding the live
+  connector session (Edge Scripting is used only for the stateless, pull-based GitOps
+  reconciler in `src/deploy/deployer.js`). Do not use mutable action references.
 - Agents may prepare stable or evaluation releases and create new version tags on
   reviewed, validated `main` commits to trigger `.github/workflows/release.yml`, without
   additional conversational approval. Follow `docs/versioning.md` and verify that the

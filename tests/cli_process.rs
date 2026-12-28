@@ -21,6 +21,11 @@ fn help_explains_local_and_granted_public_ports() {
     assert!(result.status.success());
     let help = String::from_utf8(result.stdout).unwrap();
     assert!(help.contains("tcp <local-port> [--public-port <port>]"));
+    assert!(
+        help.contains(
+            "carrothole service install [--state-dir <path>] [--transport auto|quic|wss]"
+        )
+    );
     assert!(help.contains("Approval does not mean forwarding is live"));
     let bare = run(&[]);
     assert!(bare.status.success());
@@ -34,6 +39,10 @@ fn invalid_arguments_are_not_echoed_and_valid_intents_never_claim_success() {
         &["tcp", "8080", "--public-port", "65536"],
         &["--version", "sensitive"],
         &["udp", "0"],
+        &["service"],
+        &["service", "install", "--transport", "sensitive"],
+        &["service", "install", "--wait"],
+        &["service", "status", "sensitive"],
     ] {
         let result = run(args);
         assert_eq!(result.status.code(), Some(2));
@@ -78,4 +87,25 @@ fn connector_refuses_missing_state_without_echoing_certificate_path() {
     assert_eq!(output.status.code(), Some(78));
     assert!(output.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("sensitive"));
+}
+
+#[test]
+fn service_install_rejects_unsafe_state_dir_and_missing_home_without_echoing_paths() {
+    for bad in [
+        "/tmp/bad%h-sensitive",
+        "/tmp/bad<xml>-sensitive",
+        "/tmp/bad\nsensitive",
+    ] {
+        let output = run(&["service", "install", "--state-dir", bad]);
+        assert_eq!(output.status.code(), Some(69));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("sensitive"));
+    }
+
+    let status_out = run(&["service", "status", "--json"]);
+    assert_eq!(status_out.status.code(), Some(69));
+    assert!(status_out.stdout.is_empty());
+    let stderr = String::from_utf8(status_out.stderr).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
 }

@@ -417,7 +417,7 @@ impl HostAuthenticator {
                 .map_err(|_| HandshakeError::Internal)?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                owner.issue(enrollment, device, session)
+                owner.issue_with_transport(enrollment, device, session, transport)
             })
             .await
             .map_err(|_| HandshakeError::Internal)?

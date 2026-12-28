@@ -401,6 +401,9 @@ impl<S: ReliableSession + 'static> Runtime<S> {
         }
         let runtime = self.clone();
         let (cancel, token) = cancel_pair();
+        let cancel = Arc::new(cancel);
+        self.site.metrics.register_cancel(*auth.request(), &cancel);
+        self.site.metrics.notify_event();
         let (deadline, expires) = watch::channel(started + Duration::from_secs(seconds));
         let decision = auth.clone();
         let activity = self
@@ -409,11 +412,13 @@ impl<S: ReliableSession + 'static> Runtime<S> {
             .track(&auth, &self.handle, &token, expires.clone());
         let task = tokio::spawn(async move {
             let _activity = activity;
+            let site = runtime.site.clone();
             runtime
                 .listen(listener, decision, port, token, expires)
                 .await;
+            site.metrics.notify_event();
         });
-        routes.install(auth, Arc::new(cancel), deadline, task);
+        routes.install(auth, cancel, deadline, task);
         Some(seconds)
     }
 
@@ -481,6 +486,10 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                     let decision = auth.clone();
                     let mut cancelled = cancel.clone();
                     flows.spawn(async move {
+                        let _tcp_guard = runtime
+                            .site
+                            .metrics
+                            .enter_tcp(*decision.request(), *decision.enrollment());
                         let forward = async {
                             if !runtime.current(&decision).await { return; }
                             let Ok(mut stream) = runtime.session.open().await else { return };
@@ -494,6 +503,13 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                             // owner bounds this copy by cancellation or expiry.
                             if let Ok((received, sent)) = tokio::io::copy_bidirectional(&mut socket, &mut stream).await {
                                 runtime.site.metrics.tcp_completed(received, sent);
+                                runtime.site.metrics.record_tcp_bytes(
+                                    *decision.request(),
+                                    *decision.enrollment(),
+                                    received,
+                                    sent,
+                                    super::metrics::unix_now(),
+                                );
                             }
                         };
                         tokio::select! {

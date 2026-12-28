@@ -39,6 +39,23 @@ pub fn parse_route_target(value: &str) -> Option<RouteTarget> {
     crate::policy::RequestId::parse(value).map(|_| RouteTarget::Request(value.to_owned()))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceTransport {
+    Auto,
+    Quic,
+    Wss,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceCommand {
+    Install {
+        state_dir: Option<String>,
+        transport: ServiceTransport,
+    },
+    Uninstall,
+    Status,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Intent {
     Login {
@@ -66,6 +83,7 @@ pub enum Intent {
         target: RouteTarget,
     },
     StopAll,
+    Service(ServiceCommand),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +107,8 @@ pub enum ParseError {
     InvalidLabel,
     InvalidTarget,
     InvalidDiscovery,
+    InvalidTransport,
+    InvalidStateDir,
 }
 
 impl fmt::Display for ParseError {
@@ -108,6 +128,8 @@ impl fmt::Display for ParseError {
             }
             Self::InvalidTarget => "expected a tunnel number (e.g. 1) or request ID (req_...)",
             Self::InvalidDiscovery => "invalid login origin",
+            Self::InvalidTransport => "transport must be auto, quic, or wss",
+            Self::InvalidStateDir => "state directory path must not be empty",
         };
         f.write_str(message)
     }
@@ -177,8 +199,73 @@ pub fn parse(args: &[&str]) -> Result<Intent, ParseError> {
         "stop" => Ok(Intent::Stop {
             target: parse_target(&args[1..])?,
         }),
+        "service" => parse_service(&args[1..]),
         _ => Err(ParseError::UnknownCommand),
     }
+}
+
+fn parse_service(args: &[&str]) -> Result<Intent, ParseError> {
+    let Some(subcommand) = args.first().copied() else {
+        return Err(ParseError::MissingArgument);
+    };
+    match subcommand {
+        "install" => parse_service_install(&args[1..]),
+        "uninstall" => {
+            ensure_no_args(&args[1..])?;
+            Ok(Intent::Service(ServiceCommand::Uninstall))
+        }
+        "status" => {
+            ensure_no_args(&args[1..])?;
+            Ok(Intent::Service(ServiceCommand::Status))
+        }
+        option if option.starts_with('-') => Err(ParseError::UnknownOption),
+        _ => Err(ParseError::UnexpectedArgument),
+    }
+}
+
+fn parse_service_install(args: &[&str]) -> Result<Intent, ParseError> {
+    let mut state_dir = None;
+    let mut transport = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--state-dir" => {
+                if state_dir.is_some() {
+                    return Err(ParseError::DuplicateOption);
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ParseError::MissingArgument);
+                };
+                if value.trim().is_empty() {
+                    return Err(ParseError::InvalidStateDir);
+                }
+                state_dir = Some((*value).to_owned());
+                index += 2;
+            }
+            "--transport" => {
+                if transport.is_some() {
+                    return Err(ParseError::DuplicateOption);
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ParseError::MissingArgument);
+                };
+                let parsed = match *value {
+                    "auto" => ServiceTransport::Auto,
+                    "quic" => ServiceTransport::Quic,
+                    "wss" => ServiceTransport::Wss,
+                    _ => return Err(ParseError::InvalidTransport),
+                };
+                transport = Some(parsed);
+                index += 2;
+            }
+            option if option.starts_with('-') => return Err(ParseError::UnknownOption),
+            _ => return Err(ParseError::UnexpectedArgument),
+        }
+    }
+    Ok(Intent::Service(ServiceCommand::Install {
+        state_dir,
+        transport: transport.unwrap_or(ServiceTransport::Auto),
+    }))
 }
 
 fn parse_login(args: &[&str]) -> Result<Intent, ParseError> {
@@ -598,6 +685,113 @@ mod tests {
         assert!(stop_all.json && !stop_all.wait && stop_all.intent == Intent::StopAll);
         assert_eq!(
             parse_command(&["stop", "--all", "--wait"]),
+            Err(ParseError::UnsupportedOption)
+        );
+    }
+
+    #[test]
+    fn parses_service_commands_and_rejects_invalid_options() {
+        assert_eq!(
+            parse(&["service", "install"]),
+            Ok(Intent::Service(ServiceCommand::Install {
+                state_dir: None,
+                transport: ServiceTransport::Auto,
+            }))
+        );
+        assert_eq!(
+            parse(&[
+                "service",
+                "install",
+                "--state-dir",
+                "/var/lib/carrothole",
+                "--transport",
+                "wss"
+            ]),
+            Ok(Intent::Service(ServiceCommand::Install {
+                state_dir: Some("/var/lib/carrothole".into()),
+                transport: ServiceTransport::Wss,
+            }))
+        );
+        assert_eq!(
+            parse(&["service", "install", "--transport", "quic"]),
+            Ok(Intent::Service(ServiceCommand::Install {
+                state_dir: None,
+                transport: ServiceTransport::Quic,
+            }))
+        );
+        assert_eq!(
+            parse(&["service", "uninstall"]),
+            Ok(Intent::Service(ServiceCommand::Uninstall))
+        );
+        assert_eq!(
+            parse(&["service", "status"]),
+            Ok(Intent::Service(ServiceCommand::Status))
+        );
+
+        let cmd = parse_command(&["service", "status", "--json"]).unwrap();
+        assert!(cmd.json && !cmd.wait && cmd.intent == Intent::Service(ServiceCommand::Status));
+
+        let cases: &[(&[&str], ParseError)] = &[
+            (&["service"], ParseError::MissingArgument),
+            (&["service", "bogus"], ParseError::UnexpectedArgument),
+            (&["service", "--help"], ParseError::UnknownOption),
+            (
+                &["service", "install", "--state-dir"],
+                ParseError::MissingArgument,
+            ),
+            (
+                &["service", "install", "--state-dir", "   "],
+                ParseError::InvalidStateDir,
+            ),
+            (
+                &[
+                    "service",
+                    "install",
+                    "--state-dir",
+                    "/a",
+                    "--state-dir",
+                    "/b",
+                ],
+                ParseError::DuplicateOption,
+            ),
+            (
+                &["service", "install", "--transport"],
+                ParseError::MissingArgument,
+            ),
+            (
+                &["service", "install", "--transport", "tcp"],
+                ParseError::InvalidTransport,
+            ),
+            (
+                &[
+                    "service",
+                    "install",
+                    "--transport",
+                    "wss",
+                    "--transport",
+                    "quic",
+                ],
+                ParseError::DuplicateOption,
+            ),
+            (
+                &["service", "install", "extra"],
+                ParseError::UnexpectedArgument,
+            ),
+            (
+                &["service", "install", "--bogus"],
+                ParseError::UnknownOption,
+            ),
+            (
+                &["service", "uninstall", "extra"],
+                ParseError::UnexpectedArgument,
+            ),
+            (&["service", "status", "--flag"], ParseError::UnknownOption),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(parse(args), Err(*expected), "args: {args:?}");
+        }
+        assert_eq!(
+            parse_command(&["service", "install", "--wait"]),
             Err(ParseError::UnsupportedOption)
         );
     }

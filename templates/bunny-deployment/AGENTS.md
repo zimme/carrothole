@@ -5,7 +5,8 @@ Read `.agents/skills/carrothole-setup/SKILL.md` before changing this repository.
 ## Allowed actions
 
 - Edit `carrothole.json` (version, `image_digest`, `channel`, `application_hostnames`,
-  `manage_dns`, `volume_size_gb`, `provisioning`, `gitops`).
+  `websocket_hosts`, `manage_dns`, `volume_size_gb`, `provisioning`, `gitops`). Any
+  `websocket_hosts` entry must also appear in `application_hostnames` (max 128).
 - Run `carrothole --validate carrothole.json` offline before opening a pull request.
 - Run `carrothole --initial-setup` or `carrothole --deploy --plan` using the user's
   explicitly authorized `--bunny-profile <name>`. Secret handling happens entirely

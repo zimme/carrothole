@@ -79,6 +79,22 @@ For Day-1+ config changes and upgrades in the deployment repo, recommend CalVer 
 (`YYYY.MM.DD` or `YYYY.MM.DD.N` for same-day deploys; SemVer tags are also accepted)
 while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
 
+## WebSocket hosts and GitOps pruning
+
+- **`websocket_hosts` in `carrothole.json`:** Optional array of up to 128 exact
+  lowercase FQDNs that must be a strict subset of `application_hostnames` (never
+  `carrothole.<domain>` and no wildcards or duplicates). When non-empty, reconciliation
+  sets `CARROTHOLE_WEBSOCKET_HOSTS` on the host container and enables `EnableWebSockets`
+  on the application Pull Zone; when empty, `EnableWebSockets` stays `false` on the
+  application Pull Zone.
+- **Hostname and DNS pruning:** Reconciliation removes custom hostnames from the
+  application Pull Zone that are no longer in `application_hostnames` (deleting TLS
+  certificates before removing hostnames) and deletes orphaned `carrothole-managed`
+  DNS CNAME records. It preserves `IsSystemHostname` / `IsManagedHostname` entries,
+  `carrothole.<domain>`, `worker_dns_zone_domain` subtrees, `carrothole:v1:` worker
+  records, user-created DNS records, and all application Pull Zone hostnames when
+  `provisioning.mode` is `"integrated"` without a Bunny DNS zone.
+
 ## Hidden operator commands
 
 Everyday `carrothole --help` stays focused on tunneling. Operator commands are:

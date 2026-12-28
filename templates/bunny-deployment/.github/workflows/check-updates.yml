@@ -36,7 +36,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           gh release download "$latest" --repo zimme/carrothole --pattern carrothole-deployment.tar.gz --dir "$tmp"
           gh attestation verify "$tmp/carrothole-deployment.tar.gz" --repo zimme/carrothole
-          digest=$(tar -xzOf "$tmp/carrothole-deployment.tar.gz" carrothole-deployment/release.json | jq -er '.host_digest')
+          digest=$(tar -xzOf "$tmp/carrothole-deployment.tar.gz" carrothole-deployment/release.json | jq -er --arg latest "$latest" 'select(.version == $latest and (.host_digest | type == "string") and (.host_digest | test("^sha256:[0-9a-f]{64}$"))) | .host_digest')
           jq --arg v "$latest" --arg d "$digest" '.version = $v | .image_digest = $d' carrothole.json > "$tmp/next.json"
           mv "$tmp/next.json" carrothole.json
           branch="chore/carrothole-$latest"

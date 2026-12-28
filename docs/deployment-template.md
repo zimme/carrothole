@@ -31,13 +31,16 @@ carrothole --initial-setup \
 3. Converges Bunny in one idempotent pass: DNS zone (when `manage_dns` is `true`),
    Magic Containers app (1 region, 1 replica, `/data` volume, pinned version and
    `image_digest`, `/healthz` probes), both hardened Pull Zones (no caching, no retries,
-   legacy TLS 1.0/1.1 disabled, WebSockets on management only), exact hostnames, DNS
-   records, and free TLS.
+   legacy TLS 1.0/1.1 disabled, WebSockets on management and conditionally on application
+   when `websocket_hosts` is non-empty), exact hostnames, DNS records, free TLS, and
+   pruning of removed custom hostnames and orphaned `carrothole-managed` CNAMEs.
 4. Mints a resource-pinned scoped Bunny API key (`POST /apikey/scoped`) and random
    webhook secret strictly in memory, deploys the Bunny Edge Script reconciler
    (`src/deploy/deployer.js`), uploads write-only encrypted secrets, optionally captures
    a fine-grained read-only GitHub PAT (`contents: read`) through a one-shot loopback
    browser form (or echo-off TTY prompt), and registers the GitHub webhook over stdin.
+   (Note: `SeenDeliveries` anti-replay in `src/deploy/deployer.js` is isolate-local; see
+   [threat model](threat-model.md#gitops-deployment-and-local-tooling).)
 
 For manual or CI runs without the Edge Script, pass `--no-gitops` and use:
 

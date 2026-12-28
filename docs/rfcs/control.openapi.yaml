@@ -13,8 +13,11 @@ info:
     lowercase hex. Their signed messages use the exact domain-separated binary
     encodings in src/identity/mod.rs; JSON serialization is never signed.
     Owner mutations require a fresh single-use ceremony scoped to the action,
-    object digest, and expected enrollment revision. Passkey writes also require
-    the __Host owner cookie, the session CSRF token, and an exact Origin match.
+    object digest, and expected enrollment revision. Passkey writes and session
+    sign-out also require the __Host owner cookie, the session CSRF token, and
+    an exact Origin match; missing or mismatched Origin returns 403
+    (`error.code: "wrong-origin"`), while missing or invalid `X-Carrothole-CSRF`
+    returns 403 (`error.code: "csrf"`).
     This proposal covers browser owner commands. Offline owner-key bootstrap
     and recovery remain separate from this HTTPS surface. Require exact Origin
     on all sign-in operations. The random CSRF token stays bound to its session
@@ -266,6 +269,7 @@ paths:
         "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "503": { $ref: "#/components/responses/Busy" }
 
   /api/v1/owner/session:
@@ -282,8 +286,31 @@ paths:
           description: Session ended; response clears the cookie.
           headers:
             Set-Cookie: { schema: { type: string } }
+            Clear-Site-Data: { schema: { type: string, const: '"cookies"' } }
             Cache-Control: { schema: { type: string, const: no-store } }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /api/v1/owner/bootstrap-status:
+    get:
+      tags: [Owner authentication]
+      operationId: getBootstrapStatus
+      summary: Check whether first owner passkey bootstrap is still needed
+      security: []
+      responses:
+        "200":
+          description: Boolean onboarding flag with no credential counts or IDs.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [needsFirstPasskey]
+                additionalProperties: false
+                properties:
+                  needsFirstPasskey: { type: boolean }
         "403": { $ref: "#/components/responses/Forbidden" }
         "500": { $ref: "#/components/responses/Internal" }
 
@@ -354,6 +381,7 @@ paths:
                 credentialId: { type: string }
                 clientDataJSON: { type: string }
                 attestationObject: { type: string }
+                label: { type: [string, "null"], minLength: 1, maxLength: 64 }
       responses:
         "204":
           description: First owner passkey registered.
@@ -370,11 +398,34 @@ paths:
       operationId: listOwnerPasskeys
       summary: List active owner passkeys and credential-set revision
       security: [{ OwnerCookie: [] }]
-      parameters:
-        - $ref: "#/components/parameters/Origin"
       responses:
         "200":
-          description: Active passkeys with credential-set digest and revision.
+          description: Active passkeys with credential-set digest, RP metadata, labels, and AAGUIDs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision, digest, rpId, userId, items]
+                additionalProperties: false
+                properties:
+                  revision: { type: integer, minimum: 0 }
+                  digest: { $ref: "#/components/schemas/Digest" }
+                  rpId: { type: string, minLength: 3, maxLength: 253 }
+                  userId: { type: string, maxLength: 128 }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, digest, createdAt, lastUsedAt, label, aaguid]
+                      additionalProperties: false
+                      properties:
+                        id: { type: string, maxLength: 1364 }
+                        digest: { $ref: "#/components/schemas/Digest" }
+                        createdAt: { $ref: "#/components/schemas/UnixSeconds" }
+                        lastUsedAt:
+                          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }]
+                        label: { type: [string, "null"], minLength: 1, maxLength: 64 }
+                        aaguid: { type: [string, "null"], pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -403,11 +454,58 @@ paths:
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ceremony, credentialId, clientDataJSON, attestationObject]
+              additionalProperties: false
+              properties:
+                ceremony: { type: string }
+                credentialId: { type: string }
+                clientDataJSON: { type: string }
+                attestationObject: { type: string }
+                label: { type: [string, "null"], minLength: 1, maxLength: 64 }
       responses:
         "204":
           description: Additional passkey registered.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/owner/passkeys/{credentialId}/label:
+    post:
+      tags: [Owner authentication]
+      operationId: labelOwnerPasskey
+      summary: Set or update the human-readable label on an active passkey
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              additionalProperties: false
+              properties:
+                label: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "204":
+          description: Passkey label updated.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
 
   /api/v1/owner/passkeys/{credentialId}/remove:
@@ -464,6 +562,78 @@ paths:
         "503": { $ref: "#/components/responses/Busy" }
         "500": { $ref: "#/components/responses/Internal" }
 
+  /api/v1/owner/events:
+    get:
+      tags: [Owner policy]
+      operationId: streamOwnerEvents
+      summary: Authenticated SSE stream of debounced overview, devices, telemetry, and presence updates
+      description: |
+        Returns `X-Accel-Buffering: no`. Emits `snapshot` and `update` JSON payloads
+        containing `overview`, `metrics`, `presence`, `devices` (up to 100 items),
+        `devicesTruncated`, `suggestions`, `pendingReviewCount`, and `activeDeviceCount`.
+        Keepalive ticks advance uptime and the 60-minute rolling window while idle.
+      security: [{ OwnerCookie: [] }]
+      responses:
+        "200":
+          description: Server-Sent Events stream (`snapshot`, `update`, `expired`, and keepalive comments).
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+            X-Accel-Buffering: { schema: { type: string, const: no } }
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/Busy" }
+
+  /api/v1/owner/metrics:
+    get:
+      tags: [Owner policy]
+      operationId: getOwnerMetrics
+      summary: Process-local in-memory telemetry snapshot (since host start / last 60m; resets on restart/redeploy)
+      security: [{ OwnerCookie: [] }]
+      responses:
+        "200":
+          description: Current telemetry snapshot.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TelemetrySnapshot" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/Busy" }
+
+  /api/v1/owner/activity:
+    get:
+      tags: [Owner policy]
+      operationId: listOwnerActivity
+      summary: Search, filter, and paginate policy audit activity
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
+        - name: actor
+          in: query
+          schema: { type: string, enum: [owner-key, passkey, device] }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 64, pattern: "^[a-zA-Z0-9._:-]+$" }
+      responses:
+        "200":
+          description: Filtered and paginated policy audit records.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/Busy" }
+
   /api/v1/owner/overview:
     get:
       operationId: ownerOverview
@@ -484,9 +654,14 @@ paths:
                     maxItems: 100
                     items:
                       type: object
-                      required: [protocol, hostname, port, persistent, state, serving]
+                      required: [requestId, digest, revision, status, stoppable, protocol, hostname, port, persistent, state, serving]
                       additionalProperties: false
                       properties:
+                        requestId: { $ref: "#/components/schemas/RequestId" }
+                        digest: { $ref: "#/components/schemas/Digest" }
+                        revision: { type: integer, minimum: 0 }
+                        status: { type: string, enum: [awaiting, approved, denied, expired, revoked, released] }
+                        stoppable: { type: boolean }
                         protocol: { type: string, enum: [http, tcp, udp] }
                         hostname: { type: [string, "null"] }
                         port: { type: [integer, "null"], minimum: 1, maximum: 65535 }
@@ -800,6 +975,40 @@ paths:
         "410": { $ref: "#/components/responses/Gone" }
         "500": { $ref: "#/components/responses/Internal" }
 
+  /api/v1/owner/route-requests/{requestId}/stop:
+    post:
+      tags: [Owner policy]
+      operationId: stopRouteRequest
+      summary: Stop an awaiting or approved route request immediately
+      description: |
+        OwnerAction route.stop is bound to the immutable request digest and
+        current enrollment revision. Releases the route request, queues cleanup
+        if it was approved, cancels any active runtime listener, and triggers
+        reservation retirement.
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerCommandProof" }
+      responses:
+        "200":
+          description: The stopped (released) route request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteRequest" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "410": { $ref: "#/components/responses/Gone" }
+        "500": { $ref: "#/components/responses/Internal" }
+
 components:
   securitySchemes:
     ResumeCookie:
@@ -859,7 +1068,7 @@ components:
       content:
         application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } }
     Forbidden:
-      description: Wrong Origin, CSRF token, or command scope.
+      description: Wrong Origin (`wrong-origin`), missing/invalid CSRF token (`csrf`), or command scope mismatch.
       content:
         application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } }
     NotFound:
@@ -987,6 +1196,18 @@ components:
         revision: { type: integer, minimum: 0 }
         activeGrants: { type: integer, minimum: 0, description: Unexpired grants in the owner list for an active device. }
         pendingRequests: { type: integer, minimum: 0, description: Route requests awaiting a decision on an active device. }
+        presence: { $ref: "#/components/schemas/DevicePresence" }
+    DevicePresence:
+      type: object
+      additionalProperties: false
+      required: [online, transport, connectedAt, lastSeenAt]
+      properties:
+        online: { type: boolean }
+        transport: { type: [string, "null"], enum: [quic, wss, null] }
+        connectedAt:
+          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }]
+        lastSeenAt:
+          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }]
     EnrollmentPage:
       type: object
       additionalProperties: false
@@ -1058,6 +1279,7 @@ components:
             grant.change,
             request.confirm,
             request.deny,
+            route.stop,
             passkey.register,
             passkey.remove,
           ]
@@ -1394,6 +1616,131 @@ components:
         enrollmentId: { $ref: "#/components/schemas/EnrollmentId" }
         subject: { oneOf: [{ $ref: "#/components/schemas/Digest" }, { type: "null" }] }
         revision: { type: integer, minimum: 0 }
+    ActivityItem:
+      type: object
+      additionalProperties: false
+      required: [at, event, actor, enrollmentId, subject, revision]
+      properties:
+        at: { $ref: "#/components/schemas/UnixSeconds" }
+        event: { type: string, maxLength: 64 }
+        actor: { type: string, enum: [owner-key, passkey, device] }
+        enrollmentId: { $ref: "#/components/schemas/EnrollmentId" }
+        subject: { oneOf: [{ $ref: "#/components/schemas/Digest" }, { type: "null" }] }
+        revision: { type: integer, minimum: 0 }
+    ActivityPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: { $ref: "#/components/schemas/ActivityItem" }
+        total: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 100 }
+        offset: { type: integer, minimum: 0, maximum: 10000 }
+    TelemetrySnapshot:
+      type: object
+      additionalProperties: false
+      required: [hostStartedAt, uptimeSeconds, generatedAt, requests, latencyMs, traffic, connections, series, tunnels, devices]
+      properties:
+        hostStartedAt: { $ref: "#/components/schemas/UnixSeconds" }
+        uptimeSeconds: { type: integer, minimum: 0 }
+        generatedAt: { $ref: "#/components/schemas/UnixSeconds" }
+        requests:
+          type: object
+          additionalProperties: false
+          required: [total, perMinute, status]
+          properties:
+            total: { type: integer, minimum: 0 }
+            perMinute: { type: number, minimum: 0 }
+            status:
+              type: object
+              additionalProperties: false
+              required: [s2xx, s4xx, s5xx, other]
+              properties:
+                s2xx: { type: integer, minimum: 0 }
+                s4xx: { type: integer, minimum: 0 }
+                s5xx: { type: integer, minimum: 0 }
+                other: { type: integer, minimum: 0 }
+        latencyMs:
+          type: object
+          additionalProperties: false
+          required: [avg, p50, p95]
+          properties:
+            avg: { type: number, minimum: 0 }
+            p50: { type: number, minimum: 0 }
+            p95: { type: number, minimum: 0 }
+        traffic:
+          type: object
+          additionalProperties: false
+          required: [bytesIn, bytesOut, tcpBytes, udpBytes]
+          properties:
+            bytesIn: { type: integer, minimum: 0 }
+            bytesOut: { type: integer, minimum: 0 }
+            tcpBytes: { type: integer, minimum: 0 }
+            udpBytes: { type: integer, minimum: 0 }
+        connections:
+          type: object
+          additionalProperties: false
+          required: [httpActive, tcpActive, udpAssociations, sessionsActive, sessionsPending]
+          properties:
+            httpActive: { type: integer, minimum: 0 }
+            tcpActive: { type: integer, minimum: 0 }
+            udpAssociations: { type: integer, minimum: 0 }
+            sessionsActive: { type: integer, minimum: 0 }
+            sessionsPending: { type: integer, minimum: 0 }
+        series:
+          type: array
+          maxItems: 60
+          items:
+            type: object
+            additionalProperties: false
+            required: [minute, requests, errors4xx, errors5xx, bytesIn, bytesOut]
+            properties:
+              minute: { type: integer, minimum: 0 }
+              requests: { type: integer, minimum: 0 }
+              errors4xx: { type: integer, minimum: 0 }
+              errors5xx: { type: integer, minimum: 0 }
+              bytesIn: { type: integer, minimum: 0 }
+              bytesOut: { type: integer, minimum: 0 }
+        tunnels:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [requestId, enrollmentId, protocol, requests, bytesIn, bytesOut, status2xx, status4xx, status5xx, activeConnections, avgLatencyMs, lastActivityAt]
+            properties:
+              requestId: { $ref: "#/components/schemas/RequestId" }
+              enrollmentId: { $ref: "#/components/schemas/EnrollmentId" }
+              protocol: { type: string, enum: [http, tcp, udp] }
+              requests: { type: integer, minimum: 0 }
+              bytesIn: { type: integer, minimum: 0 }
+              bytesOut: { type: integer, minimum: 0 }
+              status2xx: { type: integer, minimum: 0 }
+              status4xx: { type: integer, minimum: 0 }
+              status5xx: { type: integer, minimum: 0 }
+              activeConnections: { type: integer, minimum: 0 }
+              avgLatencyMs: { type: number, minimum: 0 }
+              lastActivityAt: { $ref: "#/components/schemas/UnixSeconds" }
+        devices:
+          type: array
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [enrollmentId, requests, bytesIn, bytesOut, activeConnections, status2xx, status4xx, status5xx, lastActivityAt]
+            properties:
+              enrollmentId: { $ref: "#/components/schemas/EnrollmentId" }
+              requests: { type: integer, minimum: 0 }
+              bytesIn: { type: integer, minimum: 0 }
+              bytesOut: { type: integer, minimum: 0 }
+              activeConnections: { type: integer, minimum: 0 }
+              status2xx: { type: integer, minimum: 0 }
+              status4xx: { type: integer, minimum: 0 }
+              status5xx: { type: integer, minimum: 0 }
+              lastActivityAt: { $ref: "#/components/schemas/UnixSeconds" }
     ErrorEnvelope:
       type: object
       additionalProperties: false

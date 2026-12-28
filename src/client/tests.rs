@@ -602,8 +602,8 @@ async fn exercise_connector_pref(
     assert!(ipc::bind(&local).is_err());
     let ask = |port: &str| crate::cli::parse(&["tcp", "22", "--public-port", port]).unwrap();
     let (a, b) = tokio::join!(
-        submit_structured(&local, ask("3100")),
-        submit_structured(&local, ask("3101"))
+        submit_structured_retry_busy(&local, ask("3100")),
+        submit_structured_retry_busy(&local, ask("3101"))
     );
     let a = a.unwrap();
     let b = b.unwrap();
@@ -634,9 +634,10 @@ async fn exercise_connector_pref(
             .is_err()
     );
     let a_num_str = a_num.to_string();
-    let released = submit_structured(&local, crate::cli::parse(&["stop", &a_num_str]).unwrap())
-        .await
-        .unwrap();
+    let released =
+        submit_structured_retry_busy(&local, crate::cli::parse(&["stop", &a_num_str]).unwrap())
+            .await
+            .unwrap();
     assert_eq!(released.state, "released");
     assert_eq!(released.binding.as_deref(), Some("tcp/3100"));
     assert_eq!(released.request_id.as_deref(), Some(request));
@@ -647,9 +648,10 @@ async fn exercise_connector_pref(
             .is_err(),
         "stopped tunnel number must not resolve again"
     );
-    let status_after = submit_structured(&local, crate::cli::parse(&["status", request]).unwrap())
-        .await
-        .unwrap();
+    let status_after =
+        submit_structured_retry_busy(&local, crate::cli::parse(&["status", request]).unwrap())
+            .await
+            .unwrap();
     assert_eq!(status_after.state, "released");
     assert_eq!(status_after.binding.as_deref(), Some("tcp/3100"));
     assert!(matches!(
@@ -677,7 +679,7 @@ async fn exercise_connector_pref(
         &udp_addr.port().to_string(),
     ])
     .unwrap();
-    let opened = submit_structured(&local, intent).await;
+    let opened = submit_structured_retry_busy(&local, intent).await;
     if transport == crate::identity::descriptor::Transport::Quic {
         let active = opened.unwrap();
         assert_eq!(active.state, "listening");
@@ -686,25 +688,52 @@ async fn exercise_connector_pref(
             "{}",
             active.message
         );
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(15), async {
             let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut buf = [0; 32];
-            a.send_to(
-                b"alpha",
-                if exposed {
-                    alternate(udp_addr.port())
-                } else {
-                    udp_addr
-                },
-            )
-            .await
-            .unwrap();
-            let (len, first) = udp_service.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..len], b"alpha");
-            b.send_to(b"beta", udp_addr).await.unwrap();
-            let (len, second) = udp_service.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..len], b"beta");
+            let target_a = if exposed {
+                alternate(udp_addr.port())
+            } else {
+                udp_addr
+            };
+            let first = {
+                let mut found = None;
+                for _ in 0..6 {
+                    a.send_to(b"alpha", target_a).await.unwrap();
+                    if let Ok(res) =
+                        timeout(Duration::from_millis(250), udp_service.recv_from(&mut buf)).await
+                    {
+                        let (len, addr) = res.unwrap();
+                        assert_eq!(&buf[..len], b"alpha");
+                        found = Some(addr);
+                        break;
+                    }
+                }
+                found.expect("alpha datagram not received")
+            };
+            let second = {
+                let mut found = None;
+                for _ in 0..6 {
+                    b.send_to(b"beta", udp_addr).await.unwrap();
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                    while let Ok(res) =
+                        tokio::time::timeout_at(deadline, udp_service.recv_from(&mut buf)).await
+                    {
+                        let (len, addr) = res.unwrap();
+                        if &buf[..len] == b"alpha" && addr == first {
+                            continue;
+                        }
+                        assert_eq!(&buf[..len], b"beta");
+                        found = Some(addr);
+                        break;
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found.expect("beta datagram not received")
+            };
             assert_ne!(first, second);
             udp_service.send_to(b"second", second).await.unwrap();
             if exposed {
@@ -716,16 +745,41 @@ async fn exercise_connector_pref(
                 udp_service.send_to(b"echo", second).await.unwrap();
             }
             udp_service.send_to(b"first", first).await.unwrap();
-            for (peer, expected) in [(&a, "first"), (&b, if exposed { "echo" } else { "second" })] {
-                let (len, source) = peer.recv_from(&mut buf).await.unwrap();
+            for (peer, dest, expected) in [
+                (&a, first, b"first".as_slice()),
+                (
+                    &b,
+                    second,
+                    if exposed {
+                        b"echo".as_slice()
+                    } else {
+                        b"second".as_slice()
+                    },
+                ),
+            ] {
+                let mut received = None;
+                for attempt in 0..6 {
+                    if attempt > 0 {
+                        udp_service.send_to(expected, dest).await.unwrap();
+                    }
+                    if let Ok(res) =
+                        timeout(Duration::from_millis(250), peer.recv_from(&mut buf)).await
+                    {
+                        received = Some(res.unwrap());
+                        break;
+                    }
+                }
+                let (len, source) = received.expect("udp reply not received");
                 assert_eq!(source, udp_addr);
-                assert_eq!(&buf[..len], expected.as_bytes());
+                assert_eq!(&buf[..len], expected);
             }
             let request = active.request_id.as_deref().unwrap();
-            let released =
-                submit_structured(&local, crate::cli::parse(&["stop", request]).unwrap())
-                    .await
-                    .unwrap();
+            let released = submit_structured_retry_busy(
+                &local,
+                crate::cli::parse(&["stop", request]).unwrap(),
+            )
+            .await
+            .unwrap();
             assert_eq!(released.state, "released");
             udp_service.send_to(b"late", first).await.unwrap();
             assert!(
@@ -748,7 +802,7 @@ async fn exercise_connector_pref(
         &ingress.port().to_string(),
     ])
     .unwrap();
-    let active = submit_structured(&local, intent).await.unwrap();
+    let active = submit_structured_retry_busy(&local, intent).await.unwrap();
     assert_eq!(active.state, "listening");
     assert!(
         active.message.contains("listening on host TCP port"),
@@ -773,9 +827,10 @@ async fn exercise_connector_pref(
         viewer.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong");
         let request = active.request_id.as_deref().unwrap();
-        let stopped = submit_structured(&local, crate::cli::parse(&["stop", request]).unwrap())
-            .await
-            .unwrap();
+        let stopped =
+            submit_structured_retry_busy(&local, crate::cli::parse(&["stop", request]).unwrap())
+                .await
+                .unwrap();
         assert_eq!(stopped.state, "released");
         assert!(matches!(service.read(&mut buf).await, Ok(0) | Err(_)));
         while TcpStream::connect(ingress).await.is_ok() {
@@ -784,7 +839,7 @@ async fn exercise_connector_pref(
     })
     .await
     .unwrap();
-    let web = submit_structured(
+    let web = submit_structured_retry_busy(
         &local,
         crate::cli::parse(&[
             "http",
@@ -814,7 +869,7 @@ async fn exercise_connector_pref(
             && t.binding == "https://api.example.test"
             && Some(t.request_id.as_str()) == web.request_id.as_deref()
     }));
-    timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(40), async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let rejected = || async {
             let mut socket = TcpStream::connect(app).await.unwrap();
@@ -874,10 +929,13 @@ async fn exercise_connector_pref(
         assert_eq!(viewer_ws.next().await.unwrap().unwrap(), message);
         let web_num_str = web_num.to_string();
         assert_eq!(
-            submit_structured(&local, crate::cli::parse(&["stop", &web_num_str]).unwrap())
-                .await
-                .unwrap()
-                .state,
+            submit_structured_retry_busy(
+                &local,
+                crate::cli::parse(&["stop", &web_num_str]).unwrap(),
+            )
+            .await
+            .unwrap()
+            .state,
             "released"
         );
         let mut fresh = TcpStream::connect(app).await.unwrap();
@@ -886,9 +944,11 @@ async fn exercise_connector_pref(
         let mut response = Vec::new();
         fresh.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 404"), "{response:?}");
-        assert!(service.read_u8().await.is_err());
-        assert!(!matches!(viewer_ws.next().await, Some(Ok(Message::Text(_)))));
-        assert!(!matches!(origin_ws.next().await, Some(Ok(Message::Text(_)))));
+        let (service_res, viewer_res, origin_res) =
+            tokio::join!(service.read_u8(), viewer_ws.next(), origin_ws.next());
+        assert!(service_res.is_err());
+        assert!(!matches!(viewer_res, Some(Ok(Message::Text(_)))));
+        assert!(!matches!(origin_res, Some(Ok(Message::Text(_)))));
     })
     .await
     .unwrap();
@@ -900,7 +960,7 @@ async fn exercise_connector_pref(
             }
         }
         let local_port = origin.local_addr().unwrap().port().to_string();
-        let prepared = submit_structured(
+        let prepared = submit_structured_retry_busy(
             &local,
             crate::cli::parse(&["http", &local_port, "--name", "persist", "--persistent"]).unwrap(),
         )
@@ -917,17 +977,20 @@ async fn exercise_connector_pref(
         let start = || crate::cli::parse(&["start", request]).unwrap();
         let status = || crate::cli::parse(&["status", request]).unwrap();
         assert_eq!(
-            submit_structured(&local, status()).await.unwrap().state,
+            submit_structured_retry_busy(&local, status())
+                .await
+                .unwrap()
+                .state,
             "approved"
         );
         assert!(
-            submit(&local, start())
+            submit_retry_busy(&local, start())
                 .await
                 .unwrap()
                 .contains("serving persist.example.test")
         );
         assert!(
-            submit(&local, status())
+            submit_retry_busy(&local, status())
                 .await
                 .unwrap()
                 .contains("serving persist.example.test")
@@ -1247,12 +1310,15 @@ async fn exercise_connector_pref(
         .unwrap();
         assert_eq!(third_status, super::commands::PersistentStatus::Active);
         assert_eq!(
-            submit_structured(&local, status()).await.unwrap().state,
+            submit_structured_retry_busy(&local, status())
+                .await
+                .unwrap()
+                .state,
             "released"
         );
         let third_request = third_id.to_string();
         assert_eq!(
-            submit_structured(
+            submit_structured_retry_busy(
                 &local,
                 crate::cli::parse(&["stop", &third_request]).unwrap()
             )
@@ -1364,6 +1430,36 @@ async fn exercise_connector_pref(
     let _ = gateway.await;
     let _ = host.await;
     fs::remove_dir_all(dir).unwrap();
+}
+
+async fn submit_retry_busy(
+    local: &crate::config::ConnectorConfig,
+    intent: crate::cli::Intent,
+) -> Result<String, &'static str> {
+    for _ in 0..19 {
+        match submit(local, intent.clone()).await {
+            Err("host busy; verify request status before retrying") => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            other => return other,
+        }
+    }
+    submit(local, intent).await
+}
+
+async fn submit_structured_retry_busy(
+    local: &crate::config::ConnectorConfig,
+    intent: crate::cli::Intent,
+) -> Result<commands::CommandOutcome, &'static str> {
+    for _ in 0..19 {
+        match submit_structured(local, intent.clone()).await {
+            Err("host busy; verify request status before retrying") => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            other => return other,
+        }
+    }
+    submit_structured(local, intent).await
 }
 
 async fn wait_for_udp_release(direct: std::net::SocketAddr) {

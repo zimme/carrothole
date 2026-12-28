@@ -18,9 +18,9 @@ bucket, or Bunny API keys in GitHub are required. With an AI agent, follow
    64-hex `owner_public_key` commitment into host configuration and back up the private
    owner directory offline.
 2. **Configure management (port `8080`).** Route `carrothole.example.com` to port `8080`
-   with WebSocket upgrades enabled, `Host` preserved, caching disabled, and legacy TLS
-   1.0/1.1 disabled (`tls_support = []`). Verify `/healthz` and
-   `/.well-known/carrothole`.
+   with WebSocket upgrades enabled, `Host` preserved (`AddHostHeader: true`), caching
+   disabled, and legacy TLS 1.0/1.1 disabled (`EnableTLS1: false`, `EnableTLS1_1: false`).
+   Verify `/healthz` and `/.well-known/carrothole`.
 3. **Configure applications (port `8081`).** Route each exact application hostname to a
    separate CDN endpoint on port `8081` with `Host` preserved, caching and retries
    disabled, legacy TLS 1.0/1.1 disabled, and managed HTTPS enabled. Confirm management
@@ -43,5 +43,8 @@ bucket, or Bunny API keys in GitHub are required. With an AI agent, follow
 - **Automatic HTTP subdomains:** keep account credentials off the host. For
   [automatic HTTP names](provisioning.md), use a scoped runtime key (or the
   [isolated worker](provision-worker.md)). Static deployments need no host token.
-- **Host environment variables:** see [configuration](configuration.md) for optional
-  WebSocket upgrades, TCP/UDP ports, and direct QUIC transport.
+- **Host environment variables and WebSocket hosts:** see [configuration](configuration.md)
+  for `websocket_hosts` / `CARROTHOLE_WEBSOCKET_HOSTS`, TCP/UDP ports, and direct QUIC
+  transport. In `carrothole.json`, `websocket_hosts` (up to 128 exact FQDNs within
+  `application_hostnames`) sets `CARROTHOLE_WEBSOCKET_HOSTS` and enables
+  `EnableWebSockets` on the application Pull Zone only when non-empty.

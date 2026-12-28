@@ -33,7 +33,7 @@ carrothole --initial-setup --bunny-profile <profile> --repo <owner/repo>
 
 ## Day 1+ changes
 
-1. Edit `carrothole.json` (version, `image_digest`, `application_hostnames`, or channel).
+1. Edit `carrothole.json` (version, `image_digest`, `application_hostnames`, `websocket_hosts`, or channel).
 2. Open a PR so the secret-free `Check deployment` workflow runs `carrothole --validate`.
 3. Merge and push a CalVer tag (recommended, for example `2026.12.27` or `2026.12.27.1`; SemVer tags are also accepted) for pull-based Bunny Edge Script GitOps (set optional `gitops.tag_prefix` for multi-environment repos), or run:
 
@@ -51,7 +51,7 @@ carrothole --initial-setup --update-gitops --bunny-profile <profile>
 
 const AGENTS_TEMPLATE: &str = "# Carrothole deployment repository rules
 
-- Edit only `carrothole.json` for host version, digest, channel, or hostname changes.
+- Edit only `carrothole.json` for host version, digest, channel, or hostname (`application_hostnames`, `websocket_hosts`) changes.
 - Run `carrothole --validate carrothole.json` before opening a PR.
 - Never request, print, commit, or pipe Bunny API keys, GitHub PATs, webhook secrets, or offline owner private keys.
 - Never edit or disable `.github/workflows/check.yml`.
@@ -82,6 +82,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(jq -er '.version' carrothole.json)
+          if ! printf '%s\\n' \"$version\" | grep -Eq '^[0-9]+\\.[0-9]+\\.0(-rc\\.[1-9][0-9]*)?$'; then
+            echo \"Invalid version in carrothole.json: $version\" >&2
+            exit 1
+          fi
           curl -fsSL \"https://raw.githubusercontent.com/zimme/carrothole/$version/scripts/install.sh\" | CARROTHOLE_VERSION=\"$version\" CARROTHOLE_VERIFY_ATTESTATION=1 sh
       - name: Validate carrothole.json
         run: carrothole --validate carrothole.json
@@ -125,7 +129,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           gh release download "$latest" --repo zimme/carrothole --pattern carrothole-deployment.tar.gz --dir "$tmp"
           gh attestation verify "$tmp/carrothole-deployment.tar.gz" --repo zimme/carrothole
-          digest=$(tar -xzOf "$tmp/carrothole-deployment.tar.gz" carrothole-deployment/release.json | jq -er '.host_digest')
+          digest=$(tar -xzOf "$tmp/carrothole-deployment.tar.gz" carrothole-deployment/release.json | jq -er --arg latest "$latest" 'select(.version == $latest and (.host_digest | type == "string") and (.host_digest | test("^sha256:[0-9a-f]{64}$"))) | .host_digest')
           jq --arg v "$latest" --arg d "$digest" '.version = $v | .image_digest = $d' carrothole.json > "$tmp/next.json"
           mv "$tmp/next.json" carrothole.json
           branch="chore/carrothole-$latest"
@@ -191,4 +195,16 @@ pub fn scaffold_repo(
         &mut written,
     )?;
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaffold_workflows_validate_version_and_release_metadata() {
+        assert!(CHECK_YML.contains("^[0-9]+\\.[0-9]+\\.0(-rc\\.[1-9][0-9]*)?$"));
+        assert!(CHECK_UPDATES_YML.contains(".version == $latest"));
+        assert!(CHECK_UPDATES_YML.contains("^sha256:[0-9a-f]{64}$"));
+    }
 }

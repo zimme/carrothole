@@ -22,6 +22,61 @@ const BUNNY_API = "https://api.bunny.net";
 const DNS_TYPE_CNAME = 2;
 const DNS_TTL = 60;
 const RESERVED_WORKER_LABELS = new Set(["carrothole", "quic", "www", "mail"]);
+const SHA40_RE = /^[0-9a-f]{40}$/;
+const ZERO_SHA = "0".repeat(40);
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Isolate-local delivery anti-replay cache (bounded in-memory V8 Map per Edge Script isolate).
+// Across cold starts, isolate restarts, or multi-PoP routing, a signed GitHub delivery can be
+// accepted more than once by a different isolate. Residual impact is bounded because every
+// webhook is authenticated with HMAC-SHA256 before recording, manifests are fetched strictly
+// by immutable 40-hex commit SHA, and reconcile() is idempotent. Older tag commits remain
+// accepted so tag-based Day-1+ rollbacks work without an external shared store.
+export class SeenDeliveries {
+  constructor({ maxEntries = 512, ttlMs = 3600_000, now = () => Date.now() } = {}) {
+    this.maxEntries = maxEntries;
+    this.ttlMs = ttlMs;
+    this.now = now;
+    this.entries = new Map();
+  }
+
+  prune(currentTime) {
+    for (const [id, expiresAt] of this.entries) {
+      if (expiresAt <= currentTime) {
+        this.entries.delete(id);
+      }
+    }
+  }
+
+  record(deliveryId) {
+    const currentTime = this.now();
+    this.prune(currentTime);
+    const key = deliveryId.toLowerCase();
+    if (this.entries.has(key)) {
+      return false;
+    }
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key, currentTime + this.ttlMs);
+    return true;
+  }
+}
+
+const defaultSeenDeliveries = new SeenDeliveries();
+
+function isCommitSha(value) {
+  return typeof value === "string" && SHA40_RE.test(value) && value !== ZERO_SHA;
+}
+
+function isValidRepo(repo) {
+  if (typeof repo !== "string" || !REPO_RE.test(repo)) return false;
+  const [owner, name] = repo.split("/");
+  return owner !== "." && owner !== ".." && name !== "." && name !== "..";
+}
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -69,6 +124,7 @@ export function validateManifest(manifest) {
     "owner_public_key",
     "channel",
     "application_hostnames",
+    "websocket_hosts",
     "manage_dns",
     "volume_size_gb",
     "application_name",
@@ -106,12 +162,25 @@ export function validateManifest(manifest) {
   const seen = new Set([mgmtHost]);
   const appHosts = manifest.application_hostnames ?? [];
   if (!Array.isArray(appHosts)) throw new Error("invalid application_hostnames");
+  const appHostSet = new Set();
   for (const host of appHosts) {
     if (!isFqdn(host) || seen.has(host)) throw new Error(`invalid or duplicate hostname: ${host}`);
     if (manageDns && host !== manifest.domain && !host.endsWith(`.${manifest.domain}`)) {
       throw new Error(`hostname outside managed domain: ${host}`);
     }
     seen.add(host);
+    appHostSet.add(host);
+  }
+  const wsHosts = manifest.websocket_hosts ?? [];
+  if (!Array.isArray(wsHosts) || wsHosts.length > 128) {
+    throw new Error("invalid websocket_hosts");
+  }
+  const seenWs = new Set();
+  for (const host of wsHosts) {
+    if (!isFqdn(host) || host === mgmtHost || seenWs.has(host) || !appHostSet.has(host)) {
+      throw new Error(`invalid websocket_hosts entry: ${host}`);
+    }
+    seenWs.add(host);
   }
   const prov = manifest.provisioning ?? { mode: "reviewed" };
   const mode = prov.mode ?? "reviewed";
@@ -136,6 +205,7 @@ export function validateManifest(manifest) {
     manage_dns: manageDns,
     volume_size_gb: volumeSize,
     application_hostnames: appHosts,
+    websocket_hosts: wsHosts,
     image_namespace: manifest.image_namespace ?? "zimme",
     image_name: manifest.image_name ?? "carrothole-host",
     application_name:
@@ -246,6 +316,9 @@ function buildEnv(manifest, appPzId, dnsZoneId, appCdn) {
     ["CARROTHOLE_QUIC_LISTEN", "127.0.0.1:7443"],
     ["CARROTHOLE_STATE_DIR", "/data/state"],
   ];
+  if (manifest.websocket_hosts.length > 0) {
+    pairs.push(["CARROTHOLE_WEBSOCKET_HOSTS", [...manifest.websocket_hosts].sort().join(",")]);
+  }
   if (manifest.provisioning.mode === "integrated") {
     pairs.push(["CARROTHOLE_PROVISION_API_KEY_FILE", "/data/provision-api-key"]);
     if (appCdn) pairs.push(["CARROTHOLE_PROVISION_DNS_TARGET", appCdn]);
@@ -279,16 +352,72 @@ function pullzonePolicy(websockets) {
   };
 }
 
-async function fetchManifest(fetchImpl, repo, tag, token) {
-  const url = `https://api.github.com/repos/${repo}/contents/carrothole.json?ref=${encodeURIComponent(tag)}`;
+export async function fetchManifest(fetchImpl, repo, ref, token) {
+  if (!isValidRepo(repo)) {
+    throw new Error("invalid repository");
+  }
+  if (!isCommitSha(ref)) {
+    throw new Error("manifest ref must be a non-zero 40-hex commit SHA");
+  }
+  const url = `https://api.github.com/repos/${repo}/contents/carrothole.json?ref=${ref}`;
   const headers = {
     Accept: "application/vnd.github.raw+json",
     "User-Agent": "carrothole-deployer",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(5000) });
-  if (!res.ok) throw new Error(`failed to fetch carrothole.json at ${tag} (HTTP ${res.status})`);
+  if (!res.ok) throw new Error(`failed to fetch carrothole.json at ${ref} (HTTP ${res.status})`);
   return JSON.parse(await res.text());
+}
+
+async function githubApiJson(fetchImpl, url, token) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "carrothole-deployer",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error(`GitHub API request failed (HTTP ${res.status})`);
+  return JSON.parse(await res.text());
+}
+
+async function resolveCommitSha(event, payload, tag, repo, fetchImpl, token) {
+  if (event === "push") {
+    return payload.after;
+  }
+  if (event === "release") {
+    if (isCommitSha(payload?.release?.target_commitish)) {
+      return payload.release.target_commitish;
+    }
+    const refData = await githubApiJson(
+      fetchImpl,
+      `https://api.github.com/repos/${repo}/git/ref/tags/${encodeURIComponent(tag)}`,
+      token,
+    );
+    if (refData?.object?.type === "commit" && isCommitSha(refData.object.sha)) {
+      return refData.object.sha;
+    }
+    if (refData?.object?.type === "tag" && isCommitSha(refData.object.sha)) {
+      const tagData = await githubApiJson(
+        fetchImpl,
+        `https://api.github.com/repos/${repo}/git/tags/${refData.object.sha}`,
+        token,
+      );
+      if (tagData?.object?.type === "commit" && isCommitSha(tagData.object.sha)) {
+        return tagData.object.sha;
+      }
+    }
+    throw new Error("unable to resolve release commit sha");
+  }
+  throw new Error("unsupported deploy event");
+}
+
+function recordFqdn(domain, name) {
+  const trimmed = (name ?? "").trim().toLowerCase();
+  const dom = domain.toLowerCase();
+  if (!trimmed || trimmed === "@") return dom;
+  if (trimmed === dom || trimmed.endsWith(`.${dom}`)) return trimmed;
+  return `${trimmed}.${dom}`;
 }
 
 async function reconcile(fetchImpl, env, manifest) {
@@ -362,7 +491,13 @@ async function reconcile(fetchImpl, env, manifest) {
   actions.push(`updated mc_app ${appId} to ${manifest.version}`);
 
   await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${mgmtPzId}`, pullzonePolicy(true));
-  await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${appPzId}`, pullzonePolicy(false));
+  await bunnyApi(
+    fetchImpl,
+    apiKey,
+    "POST",
+    `/pullzone/${appPzId}`,
+    pullzonePolicy(manifest.websocket_hosts.length > 0),
+  );
   actions.push("hardened management and application pull zones");
 
   const dnsZone =
@@ -429,14 +564,71 @@ async function reconcile(fetchImpl, env, manifest) {
           Hostname: host,
           ForceSSL: true,
         });
-        actions.push(`enabled ForceSSL for ${host}`);
+      actions.push(`enabled ForceSSL for ${host}`);
+      }
+    }
+  }
+
+  const desiredAppHosts = new Set(manifest.application_hostnames.map((h) => h.toLowerCase()));
+  const mgmtHostLower = manifest.management_hostname.toLowerCase();
+  const workerDnsHosts = new Set();
+  for (const rec of dnsZone?.Records ?? []) {
+    if (typeof rec.Comment === "string" && rec.Comment.startsWith("carrothole:v1:")) {
+      workerDnsHosts.add(recordFqdn(manifest.domain, rec.Name));
+    }
+  }
+  const workerZoneDomain =
+    manifest.provisioning.mode === "worker" &&
+    typeof manifest.provisioning.worker_dns_zone_domain === "string"
+      ? manifest.provisioning.worker_dns_zone_domain.toLowerCase()
+      : null;
+  const isWorkerOwned = (host) => {
+    const lower = host.toLowerCase();
+    if (workerDnsHosts.has(lower)) return true;
+    return Boolean(
+      workerZoneDomain && (lower === workerZoneDomain || lower.endsWith(`.${workerZoneDomain}`)),
+    );
+  };
+
+  if (!(manifest.provisioning.mode === "integrated" && !dnsZone)) {
+    for (const entry of appPz?.Hostnames ?? []) {
+      if (entry.IsSystemHostname || entry.IsManagedHostname || !entry.Value) continue;
+      const lower = entry.Value.toLowerCase();
+      if (desiredAppHosts.has(lower) || lower === mgmtHostLower || isWorkerOwned(lower)) {
+        continue;
+      }
+      if (entry.HasCertificate === true) {
+        await bunnyApi(fetchImpl, apiKey, "DELETE", `/pullzone/${appPzId}/removeCertificate`, {
+          Hostname: entry.Value,
+        });
+        actions.push(`removed certificate for ${entry.Value}`);
+      }
+      await bunnyApi(fetchImpl, apiKey, "DELETE", `/pullzone/${appPzId}/removeHostname`, {
+        Hostname: entry.Value,
+      });
+      actions.push(`removed hostname ${entry.Value}`);
+    }
+  }
+
+  if (dnsZone) {
+    for (const rec of dnsZone.Records ?? []) {
+      if (rec.Type !== DNS_TYPE_CNAME || rec.Comment !== "carrothole-managed") continue;
+      const fqdn = recordFqdn(manifest.domain, rec.Name);
+      if (fqdn !== mgmtHostLower && !desiredAppHosts.has(fqdn)) {
+        await bunnyApi(fetchImpl, apiKey, "DELETE", `/dnszone/${dnsZoneId}/records/${rec.Id}`);
+        actions.push(`deleted orphaned dns ${fqdn}`);
       }
     }
   }
   return actions;
 }
 
-export async function handleRequest(request, env, fetchImpl = fetch) {
+export async function handleRequest(
+  request,
+  env,
+  fetchImpl = fetch,
+  seenDeliveries = defaultSeenDeliveries,
+) {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/healthz") {
     return jsonResponse(200, { ok: true });
@@ -444,11 +636,21 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   if (request.method !== "POST" || url.pathname !== "/webhook") {
     return jsonResponse(404, { ok: false, error: "not found" });
   }
+  const deliveryId = request.headers.get("x-github-delivery");
+  if (!deliveryId || !UUID_RE.test(deliveryId)) {
+    return jsonResponse(400, { ok: false, error: "invalid delivery id" });
+  }
   const rawBody = await request.text();
   const sig = request.headers.get("x-hub-signature-256");
   const valid = await verifySignature(rawBody, sig, env.GITHUB_WEBHOOK_SECRET);
   if (!valid) {
     return jsonResponse(401, { ok: false, error: "invalid signature" });
+  }
+  // Isolate-local anti-replay check (only after HMAC-SHA256 passes so unauthenticated traffic
+  // cannot pollute or evict the bounded cache). Cross-isolate replay requires an external store,
+  // but impact is bounded by immutable 40-hex commit SHA manifest fetches and idempotent reconcile().
+  if (!seenDeliveries.record(deliveryId)) {
+    return jsonResponse(409, { ok: false, error: "replay" });
   }
   let payload;
   try {
@@ -457,7 +659,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     return jsonResponse(400, { ok: false, error: "invalid json" });
   }
   const expectedRepo = env.CARROTHOLE_REPO;
-  if (!expectedRepo || payload?.repository?.full_name !== expectedRepo) {
+  if (!isValidRepo(expectedRepo) || payload?.repository?.full_name !== expectedRepo) {
     return jsonResponse(403, { ok: false, error: "repository mismatch" });
   }
   const event = request.headers.get("x-github-event") ?? "";
@@ -466,13 +668,30 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   if (!tag) {
     return jsonResponse(200, { ok: true, ignored: true });
   }
+  if (event === "push" && !isCommitSha(payload?.after)) {
+    return jsonResponse(400, { ok: false, error: "missing or invalid commit sha" });
+  }
   try {
-    const rawManifest = await fetchManifest(fetchImpl, expectedRepo, tag, env.GITHUB_READ_TOKEN);
+    const commitSha = await resolveCommitSha(
+      event,
+      payload,
+      tag,
+      expectedRepo,
+      fetchImpl,
+      env.GITHUB_READ_TOKEN,
+    );
+    const rawManifest = await fetchManifest(
+      fetchImpl,
+      expectedRepo,
+      commitSha,
+      env.GITHUB_READ_TOKEN,
+    );
     const manifest = validateManifest(rawManifest);
     const actions = await reconcile(fetchImpl, env, manifest);
     return jsonResponse(200, {
       ok: true,
       tag,
+      commitSha,
       version: manifest.version,
       actions,
     });

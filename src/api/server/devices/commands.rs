@@ -221,6 +221,7 @@ pub(super) fn command(
         | OwnerAction::ChangeGrant
         | OwnerAction::ConfirmRequest
         | OwnerAction::DenyRequest
+        | OwnerAction::StopRoute
         | OwnerAction::RegisterPasskey
         | OwnerAction::RemovePasskey),
     ) = OwnerAction::parse(&input.action)
@@ -292,11 +293,12 @@ pub(super) fn command(
             .and_then(|s| s.strip_suffix("/revoke"))
             .and_then(crate::policy::GrantId::parse)
             .map(Target::Grant),
-        OwnerAction::ConfirmRequest | OwnerAction::DenyRequest => {
-            let suffix = if action == OwnerAction::ConfirmRequest {
-                "/confirm"
-            } else {
-                "/deny"
+        OwnerAction::ConfirmRequest | OwnerAction::DenyRequest | OwnerAction::StopRoute => {
+            let suffix = match action {
+                OwnerAction::ConfirmRequest => "/confirm",
+                OwnerAction::DenyRequest => "/deny",
+                OwnerAction::StopRoute => "/stop",
+                _ => return invalid(),
             };
             path.strip_prefix("/api/v1/owner/route-requests/")
                 .and_then(|s| s.strip_suffix(suffix))
@@ -344,8 +346,8 @@ pub(super) fn command(
             return grant_result(result, 200);
         }
         Target::Request(id) => {
-            return if action == OwnerAction::ConfirmRequest {
-                match store.confirm_route(proof, &id, now) {
+            return match action {
+                OwnerAction::ConfirmRequest => match store.confirm_route(proof, &id, now) {
                     Ok(decision) => reply(
                         200,
                         json!({
@@ -355,12 +357,16 @@ pub(super) fn command(
                         }),
                     ),
                     Err(error) => policy_error(error),
-                }
-            } else {
-                match store.deny_route(proof, &id, now) {
+                },
+                OwnerAction::DenyRequest => match store.deny_route(proof, &id, now) {
                     Ok(request) => reply(200, render_route_request(&request)),
                     Err(error) => policy_error(error),
-                }
+                },
+                OwnerAction::StopRoute => match store.stop_route(proof, &id, now) {
+                    Ok(request) => reply(200, render_route_request(&request)),
+                    Err(error) => policy_error(error),
+                },
+                _ => invalid(),
             };
         }
         Target::Enrollment(id) => id,

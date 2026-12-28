@@ -2,11 +2,12 @@
 //! immutable snapshot held by this process and expires after one minute.
 
 mod commands;
-mod serialize;
+pub(super) mod serialize;
 
 use commands::{Command, CreateGrantInput, WriteInput, command, create_grant};
 use serialize::{
-    device_summaries, overview, render_grant, render_route_request, render_suggestions,
+    activity_page, device_summaries, overview, render_grant, render_route_request,
+    render_suggestions,
 };
 
 use super::{
@@ -31,6 +32,8 @@ use std::{
 
 pub(super) type Output = Response<Full<Bytes>>;
 const LIST: &str = "/api/v1/owner/enrollments";
+const ACTIVITY: &str = "/api/v1/owner/activity";
+const METRICS: &str = "/api/v1/owner/metrics";
 pub(super) const START: &str = "/api/v1/owner/commands/challenges";
 const ITEMS: usize = 1024;
 const SNAPSHOTS: usize = 8;
@@ -260,6 +263,119 @@ impl RoutePages {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ActivityQuery {
+    pub limit: usize,
+    pub offset: usize,
+    pub actor: Option<String>,
+    pub q: Option<String>,
+}
+
+impl Default for ActivityQuery {
+    fn default() -> Self {
+        Self {
+            limit: 25,
+            offset: 0,
+            actor: None,
+            q: None,
+        }
+    }
+}
+
+fn decode_activity_search(raw: &str) -> Option<String> {
+    if raw.len() > 64 * 3 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len().min(64));
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')) {
+            return None;
+        }
+        if decoded.len() >= 64 {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl ActivityQuery {
+    pub(super) fn parse(raw: Option<&str>) -> Option<Self> {
+        let mut query = Self::default();
+        let mut seen_limit = false;
+        let mut seen_offset = false;
+        let mut seen_actor = false;
+        let mut seen_q = false;
+        if let Some(raw) = raw {
+            for pair in raw.split('&') {
+                let (name, value) = pair.split_once('=')?;
+                match name {
+                    "limit"
+                        if !seen_limit
+                            && !value.is_empty()
+                            && value.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let n = value.parse::<usize>().ok()?;
+                        if !(1..=100).contains(&n) {
+                            return None;
+                        }
+                        query.limit = n;
+                        seen_limit = true;
+                    }
+                    "offset"
+                        if !seen_offset
+                            && !value.is_empty()
+                            && value.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let n = value.parse::<usize>().ok()?;
+                        if n > 10_000 {
+                            return None;
+                        }
+                        query.offset = n;
+                        seen_offset = true;
+                    }
+                    "actor"
+                        if !seen_actor && matches!(value, "owner-key" | "passkey" | "device") =>
+                    {
+                        query.actor = Some(value.to_owned());
+                        seen_actor = true;
+                    }
+                    "q" if !seen_q => {
+                        let decoded = decode_activity_search(value)?;
+                        if !decoded.is_empty() {
+                            query.q = Some(decoded);
+                        }
+                        seen_q = true;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(query)
+    }
+}
+
 pub(super) fn policy_error(failure: PolicyError) -> Output {
     match failure {
         PolicyError::NotFound => error(404, "not-found"),
@@ -285,7 +401,10 @@ fn rotated(mut result: Output, token: Option<SessionToken>, remaining: u64) -> O
     result
 }
 
-pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output {
+pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Output {
+    if let Err(response) = owner::check_sec_fetch_site(&req) {
+        return response;
+    }
     let Some(cookie) = owner::cookie_token(&req) else {
         return error(401, "unauthorized");
     };
@@ -293,18 +412,24 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
     let query_text = req.uri().query().map(str::to_owned);
     let route_list =
         path.starts_with("/api/v1/owner/enrollments/") && path.ends_with("/route-requests");
-    let query = if route_list {
-        None
+    let allows_query =
+        req.method() == Method::GET && (path == LIST || route_list || path == ACTIVITY);
+    if req.uri().query().is_some() && !allows_query {
+        return invalid();
+    }
+    let (query, activity_query) = if path == ACTIVITY {
+        let Some(aq) = ActivityQuery::parse(req.uri().query()) else {
+            return invalid();
+        };
+        (None, Some(aq))
+    } else if route_list {
+        (None, None)
     } else {
         let Some(query) = Query::parse(req.uri().query()) else {
             return invalid();
         };
-        Some(query)
+        (Some(query), None)
     };
-    let allows_query = req.method() == Method::GET && (path == LIST || route_list);
-    if req.uri().query().is_some() && !allows_query {
-        return invalid();
-    }
     let write = if req.method() == Method::POST {
         if !owner::json_body(&req) {
             return invalid();
@@ -318,7 +443,12 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
         else {
             return error(403, "csrf");
         };
-        let Ok(body) = Limited::new(req.into_body(), 32768).collect().await else {
+        let Ok(Ok(body)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            Limited::new(req.into_body(), 32768).collect(),
+        )
+        .await
+        else {
             return invalid();
         };
         let body = body.to_bytes();
@@ -339,10 +469,28 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
         return invalid();
     };
 
+    let stopped_route_id = if write.is_some() {
+        path.strip_prefix("/api/v1/owner/route-requests/")
+            .and_then(|s| s.strip_suffix("/stop"))
+            .and_then(crate::policy::RequestId::parse)
+    } else {
+        None
+    };
+    let is_mutation = write.is_some() && path != START;
     let authority = site.owner.clone();
     let activity = site.activity.clone();
     let registry = site.application.clone();
     let reserved = site.reserved.clone();
+    let site_for_metrics = if path == METRICS {
+        Some(site.clone())
+    } else {
+        None
+    };
+    let presence = if path == LIST {
+        Some(site.sessions.all_presence())
+    } else {
+        None
+    };
     let suggestions = if path == LIST {
         render_suggestions(
             &site.websocket_hosts,
@@ -355,7 +503,8 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
     };
     let pages: Arc<Mutex<Pages>> = site.pages.clone();
     let route_pages: Arc<Mutex<RoutePages>> = site.route_pages.clone();
-    site.database
+    let response = site
+        .database
         .run(move |store| {
             let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else {
                 return internal();
@@ -422,8 +571,31 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
                     &registry,
                     now,
                 )
+            } else if path == METRICS {
+                match site_for_metrics {
+                    Some(site_ref) => {
+                        let snapshot = site_ref.metrics.snapshot(
+                            site_ref.sessions.active_sessions(),
+                            site_ref.sessions.pending_sessions(),
+                            now,
+                        );
+                        match serde_json::to_value(snapshot) {
+                            Ok(body) => reply(200, body),
+                            Err(_) => internal(),
+                        }
+                    }
+                    None => internal(),
+                }
+            } else if path == ACTIVITY {
+                match activity_query
+                    .as_ref()
+                    .and_then(|q| activity_page(store, q))
+                {
+                    Some(body) => reply(200, body),
+                    None => internal(),
+                }
             } else if path == LIST {
-                let Some(query) = query else {
+                let (Some(query), Some(presence)) = (query, presence) else {
                     return invalid();
                 };
                 match pages.lock() {
@@ -431,7 +603,7 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
                         store
                             .dashboard_enrollments(&checked.session, now, ITEMS + 1)
                             .ok()
-                            .and_then(|items| device_summaries(store, &items, now))
+                            .and_then(|items| device_summaries(store, &items, &presence, now))
                     }),
                     Err(_) => internal(),
                 }
@@ -489,7 +661,15 @@ pub(super) async fn handle(site: &Management, req: Request<Incoming>) -> Output 
                 checked.session.expires_at().saturating_sub(now),
             )
         })
-        .await
+        .await;
+    if is_mutation && response.status().is_success() {
+        if let Some(id) = stopped_route_id {
+            site.metrics.cancel_route(&id);
+            let _ = crate::api::server::application::retire_disconnected(site).await;
+        }
+        site.metrics.notify_event();
+    }
+    response
 }
 
 /// Only the worker holds a strong entry. Neither dashboard reads nor durable
@@ -553,8 +733,9 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::commands::{Command, initial_grants};
-    use super::serialize::render_suggestions;
+    use super::serialize::{overview_value, render_suggestions};
     use super::*;
+    use crate::owner::OwnerAuthority;
     use crate::policy::{GrantScope, PortRange};
     use http_body_util::BodyExt;
 
@@ -649,5 +830,351 @@ mod tests {
                 .status(),
             400
         );
+    }
+
+    #[test]
+    fn activity_query_validates_bounds_and_safe_search_characters() {
+        assert_eq!(
+            ActivityQuery::parse(None),
+            Some(ActivityQuery {
+                limit: 25,
+                offset: 0,
+                actor: None,
+                q: None,
+            })
+        );
+        assert_eq!(
+            ActivityQuery::parse(Some("limit=10&offset=50&actor=passkey&q=enr_01:ab-2.3")),
+            Some(ActivityQuery {
+                limit: 10,
+                offset: 50,
+                actor: Some("passkey".into()),
+                q: Some("enr_01:ab-2.3".into()),
+            })
+        );
+        assert_eq!(
+            ActivityQuery::parse(Some("q=failed%3Abad-origin")),
+            Some(ActivityQuery {
+                limit: 25,
+                offset: 0,
+                actor: None,
+                q: Some("failed:bad-origin".into()),
+            })
+        );
+        assert_eq!(
+            ActivityQuery::parse(Some("q=enr_01%3aab-2.3")),
+            Some(ActivityQuery {
+                limit: 25,
+                offset: 0,
+                actor: None,
+                q: Some("enr_01:ab-2.3".into()),
+            })
+        );
+        for bad in [
+            "",
+            "limit=0",
+            "limit=101",
+            "limit=10&limit=20",
+            "offset=10001",
+            "offset=-1",
+            "offset=1&offset=2",
+            "actor=admin",
+            "actor=device&actor=passkey",
+            "q=bad%20query",
+            "q=bad%25",
+            "q=bad%3C",
+            "q=bad%5C",
+            "q=bad%ZZ",
+            "q=bad%2",
+            "q=bad%",
+            "q=a+b",
+            "q=a'b",
+            "q=a;b",
+            "q=a&q=b",
+            &format!("q={}", "x".repeat(65)),
+            &format!("q={}", "%3A".repeat(65)),
+            "unknown=1",
+        ] {
+            assert_eq!(
+                ActivityQuery::parse(Some(bad)),
+                None,
+                "should reject {bad:?}"
+            );
+        }
+        assert!(ActivityQuery::parse(Some(&format!("q={}", "x".repeat(64)))).is_some());
+        assert_eq!(
+            ActivityQuery::parse(Some(&format!("q={}", "%3A".repeat(64)))),
+            Some(ActivityQuery {
+                limit: 25,
+                offset: 0,
+                actor: None,
+                q: Some(":".repeat(64)),
+            })
+        );
+    }
+
+    #[test]
+    fn activity_page_and_presence_and_overview_serialize_accurately() {
+        use crate::identity::{
+            EnrollmentId, Entropy, EntropyUnavailable, HostIdentity, OwnerKeyCommitment, SEED_LEN,
+            SystemClock,
+        };
+        use crate::owner::{ObjectDigest, OwnerAuthority, RelyingParty};
+        use crate::policy::RequestId;
+        use crate::session::SessionOwner;
+        use crate::store::open_host_state;
+        use crate::transport::{SessionId, Transport};
+        use rusqlite::params;
+
+        struct Fixed(u8);
+        impl Entropy for Fixed {
+            fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyUnavailable> {
+                buf.fill(self.0);
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("carrothole-dev-ser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state =
+            open_host_state(&dir.join("state"), &mut Fixed(3), Duration::from_secs(1)).unwrap();
+        let owner_key = HostIdentity::from_seed(&zeroize::Zeroizing::new([9; SEED_LEN])).unwrap();
+        let rp = RelyingParty::for_management_host("carrothole.example.com").unwrap();
+        let now = 1_800_000_000u64;
+        let (owner, _) = OwnerAuthority::bootstrap(
+            &mut state.store,
+            OwnerKeyCommitment::from_public_key(&owner_key.public_key()),
+            rp,
+            now,
+        )
+        .unwrap();
+
+        let enr1 = EnrollmentId([0xaa; 16]);
+        let enr2 = EnrollmentId([0xbb; 16]);
+        let dev1 = HostIdentity::from_seed(&zeroize::Zeroizing::new([11; SEED_LEN]))
+            .unwrap()
+            .public_key();
+        let dev2 = HostIdentity::from_seed(&zeroize::Zeroizing::new([12; SEED_LEN]))
+            .unwrap()
+            .public_key();
+        let grant_id = [0x21u8; 16];
+        let req_id = RequestId::from_bytes([0x31; 16]);
+        let req_digest = ObjectDigest([0x41; 32]);
+
+        state
+            .store
+            .transaction(|tx| {
+                let conn = tx.connection();
+                conn.execute(
+                    "INSERT INTO enrollments (id, public_key, label, status, created_at, revision)
+                     VALUES (?1, ?2, 'online-box', 'active', 1, 2)",
+                    params![enr1.as_bytes().as_slice(), dev1.as_bytes().as_slice()],
+                )?;
+                conn.execute(
+                    "INSERT INTO enrollments (id, public_key, label, status, created_at, revision)
+                     VALUES (?1, ?2, 'offline-box', 'active', 1, 0)",
+                    params![enr2.as_bytes().as_slice(), dev2.as_bytes().as_slice()],
+                )?;
+                conn.execute(
+                    "INSERT INTO grants (id, enrollment, revision, status, protocol, hostname,
+                         consent, private_network, persistent, max_lifetime, quota, created_at, expires_at)
+                     VALUES (?1, ?2, 1, 'active', 'http', 'app.example.com', 'automatic', 0, 1, 3600, 1, 1, ?3)",
+                    params![grant_id.as_slice(), enr1.as_bytes().as_slice(), (now + 3600) as i64],
+                )?;
+                conn.execute(
+                    "INSERT INTO route_requests (id, digest, enrollment, grant_id, operation, intent,
+                         policy_revision, protocol, hostname, scheme, address, port, private_network,
+                         persistent, lifetime, status, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?1, ?2, 2, 'http', 'app.example.com', 'http',
+                         x'7f000001', 8080, 0, 1, 3600, 'approved', 1, ?5)",
+                    params![
+                        req_id.as_bytes().as_slice(),
+                        req_digest.as_bytes().as_slice(),
+                        enr1.as_bytes().as_slice(),
+                        grant_id.as_slice(),
+                        (now + 3600) as i64,
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO route_reservations (request, protocol, hostname, persistent, state,
+                         session_generation, local_bound, ingress_verified, lease_expires_at)
+                     VALUES (?1, 'http', 'app.example.com', 1, 'ready', 1, 1, 1, NULL)",
+                    params![req_id.as_bytes().as_slice()],
+                )?;
+                for (at, event, actor, enr) in [
+                    (100i64, "grant-created", "passkey", enr1),
+                    (101, "route-approved", "device", enr1),
+                    (102, "route-stopped", "owner-key", enr2),
+                    (103, "route_special", "passkey", enr2),
+                ] {
+                    conn.execute(
+                        "INSERT INTO policy_audit (at, event, actor, enrollment, subject, revision)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                        params![
+                            at,
+                            event,
+                            actor,
+                            enr.as_bytes().as_slice(),
+                            req_digest.as_bytes().as_slice(),
+                        ],
+                    )?;
+                }
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+
+        // Check activity_page filtering, pagination, and underscore escaping.
+        let all = activity_page(&state.store, &ActivityQuery::default()).unwrap();
+        assert_eq!(all["total"], 4);
+        assert_eq!(all["items"][0]["event"], "route_special");
+
+        let by_actor = activity_page(
+            &state.store,
+            &ActivityQuery::parse(Some("actor=device")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(by_actor["total"], 1);
+        assert_eq!(by_actor["items"][0]["event"], "route-approved");
+
+        let by_enr = activity_page(
+            &state.store,
+            &ActivityQuery::parse(Some(&format!("q={enr1}&limit=1&offset=1"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(by_enr["total"], 2);
+        assert_eq!(by_enr["items"].as_array().unwrap().len(), 1);
+        assert_eq!(by_enr["items"][0]["event"], "grant-created");
+
+        // '_' must match literal '_' (route_special), not arbitrary single char (route-stopped).
+        let literal_underscore = activity_page(
+            &state.store,
+            &ActivityQuery::parse(Some("q=route_")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(literal_underscore["total"], 1);
+        assert_eq!(literal_underscore["items"][0]["event"], "route_special");
+
+        let dummy_session = make_read_session_for_test(&mut state.store, &owner, now);
+
+        // Check presence on device_summaries.
+        let store_arc = Arc::new(Mutex::new(state.store));
+        let sessions = SessionOwner::new(
+            store_arc.clone(),
+            Duration::from_secs(1),
+            Box::new(SystemClock),
+        );
+        let issued = sessions
+            .issue_with_transport(enr1, dev1, SessionId::new([9; 16]).unwrap(), Transport::Wss)
+            .unwrap();
+        assert!(issued.handle.activate().unwrap().is_none());
+        let presence = sessions.all_presence();
+
+        let store_guard = store_arc.lock().unwrap();
+        let views = vec![
+            crate::store::EnrollmentView {
+                id: enr1,
+                label: "online-box".into(),
+                device: host_key_for_test(&store_guard, &enr1),
+                phrase: crate::identity::verification_phrase(
+                    store_guard.host_key(),
+                    &host_key_for_test(&store_guard, &enr1),
+                ),
+                status: crate::store::EnrollmentStatus::Active,
+                created_at: 1,
+                revision: 2,
+            },
+            crate::store::EnrollmentView {
+                id: enr2,
+                label: "offline-box".into(),
+                device: dev2.clone(),
+                phrase: crate::identity::verification_phrase(store_guard.host_key(), &dev2),
+                status: crate::store::EnrollmentStatus::Active,
+                created_at: 1,
+                revision: 0,
+            },
+        ];
+        let summaries = device_summaries(&store_guard, &views, &presence, now).unwrap();
+        assert_eq!(summaries[0]["presence"]["online"], true);
+        assert_eq!(summaries[0]["presence"]["transport"], "wss");
+        assert!(summaries[0]["presence"]["connectedAt"].is_u64());
+        assert_eq!(summaries[1]["presence"]["online"], false);
+        assert!(summaries[1]["presence"]["transport"].is_null());
+
+        // Check overview_value reservation stoppable metadata.
+        let activity = Activity::default();
+        let registry = crate::api::server::application::Registry::default();
+        let ov = overview_value(
+            &store_guard,
+            &owner,
+            &dummy_session,
+            &activity,
+            &registry,
+            now,
+        )
+        .unwrap();
+        let res = &ov["reservations"][0];
+        assert_eq!(res["requestId"], req_id.to_string());
+        assert_eq!(res["digest"], hex(req_digest.as_bytes()));
+        assert_eq!(res["revision"], 2);
+        assert_eq!(res["status"], "approved");
+        assert_eq!(res["stoppable"], true);
+
+        drop(store_guard);
+        drop(issued);
+        drop(sessions);
+        drop(store_arc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn host_key_for_test(
+        store: &crate::store::Store,
+        id: &EnrollmentId,
+    ) -> crate::identity::PublicKey {
+        let bytes: Vec<u8> = store
+            .reader()
+            .query_row(
+                "SELECT public_key FROM enrollments WHERE id = ?1",
+                [id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        crate::identity::PublicKey::from_slice(&bytes).unwrap()
+    }
+
+    fn make_read_session_for_test(
+        store: &mut crate::store::Store,
+        authority: &OwnerAuthority,
+        now: u64,
+    ) -> crate::owner::ReadSession {
+        use crate::identity::{Entropy, EntropyUnavailable};
+        struct Dummy(u8);
+        impl Entropy for Dummy {
+            fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyUnavailable> {
+                buf.fill(self.0);
+                Ok(())
+            }
+        }
+        let token = crate::owner::SessionToken::parse(&"cc".repeat(32)).unwrap();
+        store
+            .transaction(|tx| {
+                let conn = tx.connection();
+                conn.execute(
+                    "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at)
+                     VALUES (x'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', -8, x'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'active', ?1)",
+                    [now as i64],
+                )?;
+                conn.execute(
+                    "INSERT INTO owner_sessions (id, token_hash, csrf_hash, credential, created_at, last_seen, rotated_at, expires_at)
+                     VALUES (x'12121212121212121212121212121212', ?1, x'3434343434343434343434343434343434343434343434343434343434343434',
+                             x'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?2, ?2, ?2, ?3)",
+                    rusqlite::params![token.digest().as_slice(), now as i64, (now + 3600) as i64],
+                )?;
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .unwrap();
+        authority
+            .authenticate(store, Some(&token.expose()), now, &mut Dummy(1))
+            .unwrap()
+            .session
     }
 }

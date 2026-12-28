@@ -30,6 +30,7 @@ mod application;
 mod commands;
 mod devices;
 mod enrollment;
+mod events;
 mod listener;
 mod owner;
 mod udp_listener;
@@ -70,6 +71,7 @@ struct Management {
     route_jobs: Arc<tokio::sync::Semaphore>,
     owner: Arc<crate::owner::OwnerAuthority>,
     readers: tokio::sync::Semaphore,
+    sse_subscribers: Arc<tokio::sync::Semaphore>,
     pages: Arc<std::sync::Mutex<devices::Pages>>,
     route_pages: Arc<std::sync::Mutex<devices::RoutePages>>,
     identity: Arc<crate::identity::HostIdentity>,
@@ -103,20 +105,32 @@ impl<T: Send + 'static> Database<T> {
         &self,
         operation: impl FnOnce(&mut T) -> Response<Full<Bytes>> + Send + 'static,
     ) -> Response<Full<Bytes>> {
+        match self.run_value(operation).await {
+            Ok(response) => response,
+            Err(error_response) => error_response,
+        }
+    }
+
+    async fn run_value<R: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> Result<R, Response<Full<Bytes>>> {
         let Ok(permit) = self.jobs.clone().try_acquire_owned() else {
-            return enrollment::error(503, "busy");
+            return Err(enrollment::error(503, "busy"));
         };
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             match store.try_lock() {
-                Ok(mut store) => operation(&mut store),
-                Err(std::sync::TryLockError::WouldBlock) => enrollment::error(503, "busy"),
-                Err(std::sync::TryLockError::Poisoned(_)) => enrollment::error(500, "internal"),
+                Ok(mut store) => Ok(operation(&mut store)),
+                Err(std::sync::TryLockError::WouldBlock) => Err(enrollment::error(503, "busy")),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    Err(enrollment::error(500, "internal"))
+                }
             }
         })
         .await
-        .unwrap_or_else(|_| enrollment::error(500, "internal"))
+        .unwrap_or_else(|_| Err(enrollment::error(500, "internal")))
     }
 }
 
@@ -162,11 +176,17 @@ fn is_local_health_probe(req: &Request<Incoming>, peer: std::net::IpAddr) -> boo
             .is_some_and(|port| port.parse::<std::num::NonZeroU16>().is_ok())
 }
 
+fn boxed(res: Response<Full<Bytes>>) -> Response<crate::http_bridge::ProxyBody> {
+    use http_body_util::BodyExt;
+    res.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+}
+
 async fn handle(
     peer: std::net::IpAddr,
     mut req: Request<Incoming>,
-    management: Option<&Management>,
-) -> Response<Full<Bytes>> {
+    management: Option<&Arc<Management>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Response<crate::http_bridge::ProxyBody> {
     let reply = |status, mime: &'static str, body: Bytes| {
         let mut res = Response::new(Full::new(body));
         *res.status_mut() = status;
@@ -189,12 +209,16 @@ async fn handle(
             header::HeaderValue::from_static("DENY"),
         );
         headers.insert(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            header::HeaderValue::from_static("same-origin"),
+        );
+        headers.insert(
             header::HeaderName::from_static("content-security-policy"),
             header::HeaderValue::from_static(
                 "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             ),
         );
-        res
+        boxed(res)
     };
     let missing = || reply(StatusCode::NOT_FOUND, "text/plain", Bytes::new());
     let Some(site) = management else {
@@ -221,18 +245,23 @@ async fn handle(
             return missing();
         };
         slot.send(pending);
-        return response;
+        return boxed(response);
     }
     let _permit = if req.method() == Method::POST {
         let Ok(permit) = site.readers.try_acquire() else {
-            return enrollment::error(503, "busy");
+            return boxed(enrollment::error(503, "busy"));
         };
         Some(permit)
     } else {
         None
     };
     let path = req.uri().path();
+    if path == "/api/v1/owner/events" {
+        return events::stream(site, req, shutdown).await;
+    }
     if path == "/api/v1/owner/overview"
+        || path == "/api/v1/owner/metrics"
+        || path == "/api/v1/owner/activity"
         || path == "/api/v1/owner/enrollments"
         || path.starts_with("/api/v1/owner/enrollments/")
         || path.starts_with("/api/v1/owner/route-requests/")
@@ -243,13 +272,13 @@ async fn handle(
             && path.starts_with("/api/v1/owner/enrollments/")
             && path.ends_with("/revoke");
         let response = devices::handle(site, req).await;
-        if revoking
-            && response.status().is_success()
-            && site.sessions.process_disconnects().await.is_err()
-        {
-            return enrollment::error(503, "busy");
+        if revoking && response.status().is_success() {
+            if site.sessions.process_disconnects().await.is_err() {
+                return boxed(enrollment::error(503, "busy"));
+            }
+            site.metrics.notify_event();
         }
-        return response;
+        return boxed(response);
     }
     if req.uri().query().is_some() {
         return missing();
@@ -257,27 +286,28 @@ async fn handle(
     if path == "/api/v1/owner/passkeys"
         || path == "/api/v1/owner/passkeys/add/options"
         || path == "/api/v1/owner/passkeys/add/finish"
-        || (path.starts_with("/api/v1/owner/passkeys/") && path.ends_with("/remove"))
+        || (path.starts_with("/api/v1/owner/passkeys/")
+            && (path.ends_with("/remove") || path.ends_with("/label")))
     {
-        return owner::passkeys(site, req).await;
+        return boxed(owner::passkeys(site, req).await);
     }
     if path.starts_with("/api/v1/owner/") {
-        return owner::handle(site, peer, req).await;
+        return boxed(owner::handle(site, peer, req).await);
     }
     if req.method() == Method::POST {
         let path = req.uri().path();
         if path == "/api/v1/provision/snapshot" {
-            return provision::poll(site, req).await;
+            return boxed(provision::poll(site, req).await);
         }
         if path == "/api/v1/enrollments" {
-            return enrollment::handle(site, peer, req, None).await;
+            return boxed(enrollment::handle(site, peer, req, None).await);
         }
         if let Some(id) = path
             .strip_prefix("/api/v1/enrollments/")
             .and_then(|s| s.strip_suffix("/status"))
             .and_then(crate::identity::EnrollmentId::parse)
         {
-            return enrollment::handle(site, peer, req, Some(id)).await;
+            return boxed(enrollment::handle(site, peer, req, Some(id)).await);
         }
     }
     if req.method() != Method::GET
@@ -297,10 +327,35 @@ async fn handle(
             "text/css",
             Bytes::from_static(include_bytes!("../../dashboard/style.css")),
         ),
+        "/dashboard/theme.js" => reply(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            Bytes::from_static(include_bytes!("../../dashboard/theme.js")),
+        ),
         "/dashboard/app.js" => reply(
             StatusCode::OK,
             "text/javascript",
             Bytes::from_static(include_bytes!("../../dashboard/app.js")),
+        ),
+        "/dashboard/dom.js" => reply(
+            StatusCode::OK,
+            "text/javascript",
+            Bytes::from_static(include_bytes!("../../dashboard/dom.js")),
+        ),
+        "/dashboard/telemetry.js" => reply(
+            StatusCode::OK,
+            "text/javascript",
+            Bytes::from_static(include_bytes!("../../dashboard/telemetry.js")),
+        ),
+        "/dashboard/activity.js" => reply(
+            StatusCode::OK,
+            "text/javascript",
+            Bytes::from_static(include_bytes!("../../dashboard/activity.js")),
+        ),
+        "/dashboard/events.js" => reply(
+            StatusCode::OK,
+            "text/javascript",
+            Bytes::from_static(include_bytes!("../../dashboard/events.js")),
         ),
         "/dashboard/grants.js" => reply(
             StatusCode::OK,
@@ -321,7 +376,7 @@ async fn handle(
             ),
             None => missing(),
         },
-        "/readyz" => {
+        "/readyz" => boxed(
             site.database
                 .run(|store| match store.schema_version() {
                     Ok(version) if version > 0 => {
@@ -329,8 +384,8 @@ async fn handle(
                     }
                     _ => enrollment::error(503, "unavailable"),
                 })
-                .await
-        }
+                .await,
+        ),
         "/livez" | "/healthz" => reply(StatusCode::OK, "text/plain", Bytes::from_static(b"ok\n")),
         _ => missing(),
     }
@@ -373,18 +428,29 @@ async fn serve(
             Err(e) => return Err(e),
         };
         let site = site.clone();
+        let conn_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let upgrade = crate::http_bridge::UpgradeSlot::default();
             let slot = upgrade.clone();
             let service = service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(slot.clone());
                 let site = site.clone();
+                let req_shutdown = conn_shutdown.clone();
                 async move {
-                    use http_body_util::BodyExt;
                     let response = if is_management {
-                        handle(peer.ip(), request, Some(&site))
+                        if request.uri().path() == "/api/v1/owner/events" {
+                            handle(peer.ip(), request, Some(&site), req_shutdown).await
+                        } else {
+                            match timeout(
+                                Duration::from_secs(5),
+                                handle(peer.ip(), request, Some(&site), req_shutdown),
+                            )
                             .await
-                            .map(|body| body.map_err(|never| match never {}).boxed_unsync())
+                            {
+                                Ok(res) => res,
+                                Err(_) => boxed(enrollment::error(503, "busy")),
+                            }
+                        }
                     } else {
                         site.application.serve(request, &site.websocket_hosts).await
                     };
@@ -397,12 +463,19 @@ async fn serve(
                 .keep_alive(false)
                 .max_headers(64)
                 .max_buf_size(16384);
-            let served = timeout(
-                Duration::from_secs(if is_management { 5 } else { 60 }),
-                http.serve_connection(TokioIo::new(socket), service)
-                    .with_upgrades(),
-            )
-            .await;
+            let served = if is_management {
+                Ok(http
+                    .serve_connection(TokioIo::new(socket), service)
+                    .with_upgrades()
+                    .await)
+            } else {
+                timeout(
+                    Duration::from_secs(60),
+                    http.serve_connection(TokioIo::new(socket), service)
+                        .with_upgrades(),
+                )
+                .await
+            };
             if let Ok(Ok(())) = served {
                 upgrade.finish().await;
             }
@@ -618,6 +691,7 @@ pub async fn run(config: HostConfig) -> io::Result<()> {
         zone: domain,
         owner: Arc::new(owner),
         readers: tokio::sync::Semaphore::new(32),
+        sse_subscribers: Arc::new(tokio::sync::Semaphore::new(events::MAX_SSE_SUBSCRIBERS)),
         pages: Default::default(),
         route_pages: Default::default(),
         identity: Arc::new(state.identity),
@@ -682,6 +756,7 @@ pub async fn run(config: HostConfig) -> io::Result<()> {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if sessions.process_disconnects().await.map_err(|_|io::Error::other("disconnect processing failed"))? > 0 {
                     record(Event::DisconnectsReconciled);
+                    site.metrics.notify_event();
                 }
                 application::retire_disconnected(&site).await?;
             }
@@ -873,16 +948,67 @@ async fn serve_quic(
     }
 }
 
+struct TouchingStream<S> {
+    inner: S,
+    handle: Arc<crate::session::SessionHandle>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TouchingStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll
+            && buf.filled().len() > before
+        {
+            self.handle.touch(metrics::unix_now());
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TouchingStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Run authenticated heartbeats and route dispatch for one session generation.
 async fn serve_authenticated<S: ReliableSession + 'static>(
     session: S,
-    mut control: S::Stream,
+    control: S::Stream,
     handle: crate::session::SessionHandle,
     site: Arc<Management>,
 ) {
     let handle = Arc::new(handle);
     let session = Arc::new(session);
     record(Event::Admitted);
+    site.metrics.notify_event();
+    let mut control = TouchingStream {
+        inner: control,
+        handle: handle.clone(),
+    };
     let mut routes = listener::Routes::default();
     let mut cancelled = handle.token();
     let reason = tokio::select! {
@@ -909,6 +1035,7 @@ async fn serve_authenticated<S: ReliableSession + 'static>(
     })
     .await;
     drop(handle);
+    site.metrics.notify_event();
 }
 
 #[cfg(test)]
