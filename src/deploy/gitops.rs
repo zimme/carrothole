@@ -858,9 +858,9 @@ mod tests {
 
     #[test]
     fn pat_url_and_token_validation_work() {
-        let url = build_pat_url("zimme/fridlund-dev-carrothole", "fridlund-dev");
+        let url = build_pat_url("octocat/example-carrothole", "example-com");
         assert!(url.starts_with("https://github.com/settings/personal-access-tokens/new?"));
-        assert!(url.contains("target_name=zimme"));
+        assert!(url.contains("target_name=octocat"));
         assert!(url.contains("contents=read"));
         assert!(is_valid_github_token(&format!(
             "{}_{}",

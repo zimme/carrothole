@@ -1,16 +1,35 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-for path in CHANGELOG.md deno*.json deno*.lock Dockerfile.rust* compose.rust.yaml third_party/frp.* apps packages; do
+js_rt=$(printf 'de%s' 'no')
+for path in CHANGELOG.md "${js_rt}"*.json "${js_rt}"*.lock Dockerfile.rust* compose.rust.yaml third_party/frp.* apps packages; do
   if [ -e "$path" ]; then echo "Retired product input: $path" >&2; exit 1; fi
 done
-if grep -Ein 'deno[ :/@.]|frp[ :/@.]|Dockerfile\.rust' Dockerfile compose*.yaml .github/workflows/*.yml; then
+if grep -Ein "${js_rt}[ :/@.]|frp[ :/@.]|"'Dockerfile\.rust' Dockerfile compose*.yaml .github/workflows/*.yml; then
   echo 'Unexpected legacy build or release path' >&2
+  exit 1
+fi
+# Prevent the forbidden legacy JS runtime word across tracked text files
+# (only the historical Accepted ADR docs/decisions/rust-runtime.md is exempt).
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  bad_rt=$(git ls-files -z | xargs -0 grep -IinH "$js_rt" -- | grep -Ev '^docs/decisions/rust-runtime\.md:' || true)
+else
+  bad_rt=$(find . \( -name .git -o -name target -o -name node_modules -o -name coverage -o -name __pycache__ -o -name .terraform \) -prune -o -type f ! -path './docs/decisions/rust-runtime.md' -print0 | xargs -0 grep -IinH "$js_rt" -- || true)
+fi
+if [ -n "$bad_rt" ]; then
+  printf '%s\n' "$bad_rt" >&2
+  echo 'Forbidden legacy JS runtime reference found (only docs/decisions/rust-runtime.md is exempt)' >&2
   exit 1
 fi
 # Prevent stale pre-rename product branding without embedding the literal token here.
 old_brand=$(printf 'bun%s[-_ ]?hole' 'ny')
-if git ls-files -z 2>/dev/null | xargs -0 grep -IinE "$old_brand" -- >&2; then
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  bad_brand=$(git ls-files -z | xargs -0 grep -IinHE "$old_brand" -- || true)
+else
+  bad_brand=$(find . \( -name .git -o -name target -o -name node_modules -o -name coverage -o -name __pycache__ -o -name .terraform \) -prune -o -type f -print0 | xargs -0 grep -IinHE "$old_brand" -- || true)
+fi
+if [ -n "$bad_brand" ]; then
+  printf '%s\n' "$bad_brand" >&2
   echo 'Stale product branding found in tracked files' >&2
   exit 1
 fi
@@ -34,7 +53,8 @@ for target in host connector; do
   grep -q "^      target: $target$" compose.test.yaml
 done
 grep -Fq 'cargo build --offline --locked --release --bin carrothole-host --bin carrothole --bin carrothole-controller' Dockerfile
-for skill_file in .agents/skills/*/SKILL.md; do
+check_skill_frontmatter() {
+  skill_file=$1
   skill_dir=$(basename "$(dirname "$skill_file")")
   awk -v dir="$skill_dir" -v file="$skill_file" '
     NR == 1 && $0 != "---" { print "Missing YAML frontmatter in " file > "/dev/stderr"; exit 1 }
@@ -47,10 +67,17 @@ for skill_file in .agents/skills/*/SKILL.md; do
       if (desc == "") { print "Missing description in " file > "/dev/stderr"; exit 1 }
     }
   ' "$skill_file" || exit 1
+}
+for skill_file in .agents/skills/*/SKILL.md; do
+  check_skill_frontmatter "$skill_file"
+  skill_dir=$(basename "$(dirname "$skill_file")")
   grep -Fq "\`$skill_dir\`" AGENTS.md || {
     echo "Skill '$skill_dir' is not listed in root AGENTS.md" >&2
     exit 1
   }
+done
+for skill_file in templates/bunny-deployment/.agents/skills/*/SKILL.md; do
+  check_skill_frontmatter "$skill_file"
 done
 release=.github/workflows/release.yml
 grep -Fxq '    environment: Release' "$release"
@@ -134,19 +161,22 @@ check_anchor() {
   fi
 }
 
+# Repo-wide U+2014 em-dash check across all tracked text files (including fenced code blocks).
 em_dash=$(printf '\342\200\224')
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  bad_em=$(git ls-files -z | xargs -0 grep -InH "$em_dash" -- || true)
+else
+  bad_em=$(find . \( -name .git -o -name target -o -name node_modules -o -name coverage -o -name __pycache__ -o -name .terraform \) -prune -o -type f -print0 | xargs -0 grep -InH "$em_dash" -- || true)
+fi
+if [ -n "$bad_em" ]; then
+  printf '%s\n' "$bad_em" >&2
+  echo "Em dash (U+2014) found in tracked files (use colons, commas, or separate sentences)" >&2
+  exit 1
+fi
+
 for md in $(find AGENTS.md README.md CONTRIBUTING.md SECURITY.md SUPPORT.md \
   .agents docs templates/bunny-deployment \
   -path '*/.terraform' -prune -o -name '*.md' -type f -print | sort); do
-  if awk -v em="$em_dash" '
-    /^```/ || /^~~~/ { fence = !fence; next }
-    fence { next }
-    index($0, em) > 0 { print FILENAME ":" NR; bad = 1 }
-    END { exit bad ? 0 : 1 }
-  ' "$md" >&2; then
-    echo "Em dash found in $md (use colons, commas, or separate sentences)" >&2
-    broken_links=1
-  fi
   dir=$(dirname "$md")
   links=$(awk '
     /^```/ || /^~~~/ { fence = !fence; next }
@@ -191,6 +221,24 @@ for md in $(find AGENTS.md README.md CONTRIBUTING.md SECURITY.md SUPPORT.md \
       broken_links=1
       continue
     fi
+    case "$md" in
+      templates/bunny-deployment/*)
+        template_root=$(cd templates/bunny-deployment && pwd -P)
+        if [ -d "$target" ]; then
+          resolved_target=$(cd "$target" && pwd -P)
+        else
+          resolved_target="$(cd "$(dirname "$target")" && pwd -P)/$(basename "$target")"
+        fi
+        case "$resolved_target" in
+          "$template_root"|"$template_root"/*) ;;
+          *)
+            echo "Template markdown link escapes templates/bunny-deployment in $md -> $href" >&2
+            broken_links=1
+            continue
+            ;;
+        esac
+        ;;
+    esac
     if [ -n "$anchor" ] && [ -f "$target" ]; then
       check_anchor "$target" "$anchor" "$md" "$href"
     fi

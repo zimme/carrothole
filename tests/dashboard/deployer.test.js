@@ -8,7 +8,19 @@ const testableSource = rawSource.replace(
   'import * as BunnySDK from "@bunny.net/edgescript-sdk";',
   'const BunnySDK = undefined;',
 );
-const { handleRequest, validateManifest, isVersionTag, SeenDeliveries, fetchManifest } = await import(
+const {
+  handleRequest,
+  validateManifest,
+  verifySignature,
+  isVersionTag,
+  SeenDeliveries,
+  fetchManifest,
+  resolveCommitSha,
+  SubrequestBudget,
+  SubrequestBudgetExhaustedError,
+  PayloadTooLargeError,
+  redactSecrets,
+} = await import(
   'data:text/javascript;base64,' + Buffer.from(testableSource).toString('base64')
 );
 
@@ -866,4 +878,618 @@ test('SeenDeliveries is isolate-local and tag-based rollback reconciles idempote
     `carrothole-host:1.0.0-rc.33@${digestNew}`,
     `carrothole-host:1.0.0-rc.32@${digestOld}`,
   ]);
+});
+
+test('outbound fetch calls set redirect: error and loadFreeCertificate keeps 25s timeout', async () => {
+  const manifest = validManifest();
+  const calls = [];
+  const timeoutArgs = [];
+  const origTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    timeoutArgs.push(ms);
+    return origTimeout.call(AbortSignal, ms);
+  };
+
+  try {
+    const tagObjectSha = 'd'.repeat(40);
+    const resolvedCommitSha = 'e'.repeat(40);
+    const fakeFetch = async (url, init = {}) => {
+      calls.push({ url, method: init.method ?? 'GET', redirect: init.redirect, signal: init.signal });
+      if (url === 'https://api.github.com/repos/zimme/example-deploy/git/ref/tags/1.0.0') {
+        return new Response(JSON.stringify({ object: { type: 'tag', sha: tagObjectSha } }), { status: 200 });
+      }
+      if (url === `https://api.github.com/repos/zimme/example-deploy/git/tags/${tagObjectSha}`) {
+        return new Response(JSON.stringify({ object: { type: 'commit', sha: resolvedCommitSha } }), { status: 200 });
+      }
+      if (url === `https://api.github.com/repos/zimme/example-deploy/contents/carrothole.json?ref=${resolvedCommitSha}`) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/mc/apps/app-1' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ containerTemplates: [{ imageRegistryId: '1156' }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/10' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 10, Hostnames: [{ Value: 'mgmt.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/11' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 11, Hostnames: [{ Value: 'app.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/dnszone/20') {
+        return new Response(JSON.stringify({ Id: 20, Records: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const body = JSON.stringify({
+      action: 'published',
+      release: { tag_name: '1.0.0', target_commitish: 'main' },
+      repository: { full_name: 'zimme/example-deploy' },
+    });
+    const res = await handleRequest(
+      new Request('https://deployer.b-cdn.net/webhook', {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'release',
+          'x-github-delivery': nextDeliveryId(),
+          'x-hub-signature-256': sign(body),
+        },
+        body,
+      }),
+      baseEnv(),
+      fakeFetch,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.match(res.headers.get('content-type') ?? '', /^application\/json/i);
+    assert.ok(calls.length >= 10);
+    for (const call of calls) {
+      assert.equal(call.redirect, 'error', `expected redirect: error for ${call.url}`);
+      assert.ok(call.signal instanceof AbortSignal, `expected AbortSignal for ${call.url}`);
+    }
+    assert.ok(timeoutArgs.includes(25000), 'expected 25000ms AbortSignal.timeout for loadFreeCertificate');
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
+});
+
+test('bounded webhook reader rejects oversized Content-Length and chunked streams with 413 and cancels early', async () => {
+  let contentLengthCanceled = false;
+  let outboundCalled = false;
+  const fakeFetch = async () => {
+    outboundCalled = true;
+    return new Response('{}', { status: 200 });
+  };
+
+  const oversizedHeaderReq = {
+    url: 'https://deployer.b-cdn.net/webhook',
+    method: 'POST',
+    headers: new Headers({
+      'x-github-event': 'push',
+      'x-github-delivery': nextDeliveryId(),
+      'x-hub-signature-256': 'sha256=' + '0'.repeat(64),
+      'content-length': String(1024 * 1024 + 1),
+    }),
+    body: new ReadableStream({
+      cancel() {
+        contentLengthCanceled = true;
+      },
+    }),
+  };
+  const res1 = await handleRequest(oversizedHeaderReq, baseEnv(), fakeFetch);
+  assert.equal(res1.status, 413);
+  assert.deepEqual(await res1.json(), { ok: false, error: 'payload too large' });
+  assert.equal(contentLengthCanceled, true);
+  assert.equal(outboundCalled, false);
+
+  let streamCanceled = false;
+  let chunksDelivered = 0;
+  const oversizedStream = new ReadableStream({
+    pull(controller) {
+      chunksDelivered += 1;
+      controller.enqueue(new Uint8Array(256 * 1024));
+    },
+    cancel() {
+      streamCanceled = true;
+    },
+  });
+  const res2 = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': 'sha256=' + '0'.repeat(64),
+      },
+      body: oversizedStream,
+      duplex: 'half',
+    }),
+    baseEnv(),
+    fakeFetch,
+  );
+  assert.equal(res2.status, 413);
+  assert.deepEqual(await res2.json(), { ok: false, error: 'payload too large' });
+  assert.equal(streamCanceled, true);
+  assert.equal(chunksDelivered, 5);
+  assert.equal(outboundCalled, false);
+});
+
+test('early 404 and 400 invalid deliveryId cancel request.body and non-object JSON returns 400', async () => {
+  let canceled404 = false;
+  const res404 = await handleRequest(
+    new Request('https://deployer.b-cdn.net/other', {
+      method: 'POST',
+      body: new ReadableStream({
+        cancel() {
+          canceled404 = true;
+        },
+      }),
+      duplex: 'half',
+    }),
+    baseEnv(),
+  );
+  assert.equal(res404.status, 404);
+  assert.equal(canceled404, true);
+
+  let canceled400 = false;
+  const res400 = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: { 'x-github-delivery': 'not-a-uuid' },
+      body: new ReadableStream({
+        cancel() {
+          canceled400 = true;
+        },
+      }),
+      duplex: 'half',
+    }),
+    baseEnv(),
+  );
+  assert.equal(res400.status, 400);
+  assert.equal(canceled400, true);
+
+  for (const rawJson of ['[]', 'null', '"string"', '123']) {
+    const res = await handleRequest(
+      new Request('https://deployer.b-cdn.net/webhook', {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'push',
+          'x-github-delivery': nextDeliveryId(),
+          'x-hub-signature-256': sign(rawJson),
+        },
+        body: rawJson,
+      }),
+      baseEnv(),
+    );
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { ok: false, error: 'invalid json' });
+  }
+});
+
+test('outbound responses enforce byte bounds and cancel streams on errors, 204, and loadFreeCertificate', async () => {
+  // Oversized GitHub manifest cancels stream and fails.
+  let manifestCanceled = false;
+  const oversizedManifestFetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64 * 1024));
+      },
+      cancel() {
+        manifestCanceled = true;
+      },
+    }),
+  });
+  await assert.rejects(
+    () => fetchManifest(oversizedManifestFetch, 'zimme/example-deploy', COMMIT_SHA, ''),
+    (err) => err instanceof PayloadTooLargeError,
+  );
+  assert.equal(manifestCanceled, true);
+
+  // Non-2xx GitHub response cancels body.
+  let ghErrCanceled = false;
+  const ghErrFetch = async () => ({
+    ok: false,
+    status: 404,
+    headers: new Headers(),
+    body: {
+      cancel: async () => {
+        ghErrCanceled = true;
+      },
+    },
+  });
+  await assert.rejects(() => fetchManifest(ghErrFetch, 'zimme/example-deploy', COMMIT_SHA, ''));
+  assert.equal(ghErrCanceled, true);
+
+  // Oversized Bunny API response cancels stream and returns 500.
+  let bunnyOversizedCanceled = false;
+  const manifest = validManifest();
+  const body = JSON.stringify({
+    ref: 'refs/tags/2026.12.26',
+    after: COMMIT_SHA,
+    repository: { full_name: 'zimme/example-deploy' },
+  });
+  const resOversizedBunny = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    async (url) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/mc/apps/app-1') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(1024 * 1024 + 10) }),
+          body: {
+            cancel: async () => {
+              bunnyOversizedCanceled = true;
+            },
+          },
+        };
+      }
+      return new Response('{}', { status: 200 });
+    },
+  );
+  assert.equal(resOversizedBunny.status, 500);
+  assert.equal(bunnyOversizedCanceled, true);
+
+  // Non-2xx Bunny API, 204 Bunny API, and both 200 and 400 loadFreeCertificate cancel response bodies.
+  const canceledUrls = [];
+  const trackCancel = (url, status) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers(),
+    body: new ReadableStream({
+      cancel() {
+        canceledUrls.push(`${status}:${url}`);
+      },
+    }),
+  });
+
+  const resCertCancel = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    async (url, init = {}) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/mc/apps/app-1' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ containerTemplates: [{ imageRegistryId: '1156' }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/mc/apps/app-1' && init.method === 'PUT') {
+        return trackCancel(url, 204);
+      }
+      if (url === 'https://api.bunny.net/pullzone/10' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 10, Hostnames: [{ Value: 'mgmt.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/11' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 11, Hostnames: [{ Value: 'app.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/dnszone/20') {
+        return new Response(JSON.stringify({ Id: 20, Records: [] }), { status: 200 });
+      }
+      if (url.includes('loadFreeCertificate?hostname=carrothole.example.com')) {
+        return trackCancel(url, 200);
+      }
+      if (url.includes('loadFreeCertificate?hostname=api.example.com')) {
+        return trackCancel(url, 400);
+      }
+      return new Response('{}', { status: 200 });
+    },
+  );
+  assert.equal(resCertCancel.status, 200);
+  assert.ok(canceledUrls.includes('204:https://api.bunny.net/mc/apps/app-1'));
+  assert.ok(canceledUrls.some((entry) => entry.startsWith('200:') && entry.includes('carrothole.example.com')));
+  assert.ok(canceledUrls.some((entry) => entry.startsWith('400:') && entry.includes('api.example.com')));
+
+  let bunnyErrCanceled = false;
+  const resBunnyErr = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    async (url) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      return {
+        ok: false,
+        status: 502,
+        headers: new Headers(),
+        body: {
+          cancel: async () => {
+            bunnyErrCanceled = true;
+          },
+        },
+      };
+    },
+  );
+  assert.equal(resBunnyErr.status, 500);
+  assert.equal(bunnyErrCanceled, true);
+});
+
+test('SubrequestBudget tracks calls, returns 503 on exhaustion, and propagates past loadFreeCertificate', async () => {
+  const unitBudget = new SubrequestBudget(2);
+  assert.equal(unitBudget.used, 0);
+  assert.equal(unitBudget.remaining, 2);
+  unitBudget.consume();
+  unitBudget.consume();
+  assert.equal(unitBudget.used, 2);
+  assert.equal(unitBudget.remaining, 0);
+  assert.throws(() => unitBudget.consume(), (err) => err instanceof SubrequestBudgetExhaustedError);
+  assert.throws(() => new SubrequestBudget(0));
+
+  const manifest = validManifest();
+  const body = JSON.stringify({
+    ref: 'refs/tags/2026.12.26',
+    after: COMMIT_SHA,
+    repository: { full_name: 'zimme/example-deploy' },
+  });
+  const happyFetch = async (url, init = {}) => {
+    if (url.startsWith('https://api.github.com/')) {
+      return new Response(JSON.stringify(manifest), { status: 200 });
+    }
+    if (url === 'https://api.bunny.net/mc/apps/app-1' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ containerTemplates: [{ imageRegistryId: '1156' }] }), { status: 200 });
+    }
+    if (url === 'https://api.bunny.net/pullzone/10' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ Id: 10, Hostnames: [{ Value: 'mgmt.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+    }
+    if (url === 'https://api.bunny.net/pullzone/11' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ Id: 11, Hostnames: [{ Value: 'app.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+    }
+    if (url === 'https://api.bunny.net/dnszone/20') {
+      return new Response(JSON.stringify({ Id: 20, Records: [] }), { status: 200 });
+    }
+    return new Response('{}', { status: 200 });
+  };
+
+  // Full reconcile uses 16 subrequests here; budget of 10 exhausts right on the 11th call
+  // (loadFreeCertificate) and must return 503 instead of being swallowed as tls pending.
+  const tightBudget = new SubrequestBudget(10);
+  let loadCertReached = false;
+  const resExhausted = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    async (url, init = {}) => {
+      if (url.includes('loadFreeCertificate')) {
+        loadCertReached = true;
+      }
+      return happyFetch(url, init);
+    },
+    new SeenDeliveries(),
+    tightBudget,
+  );
+  assert.equal(resExhausted.status, 503);
+  assert.equal(loadCertReached, false);
+
+  // Full default 50-subrequest budget succeeds and records exact subrequest count.
+  const fullBudget = new SubrequestBudget();
+  const resOk = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    happyFetch,
+    new SeenDeliveries(),
+    fullBudget,
+  );
+  assert.equal(resOk.status, 200);
+  assert.equal(fullBudget.used, 16);
+  assert.equal(fullBudget.remaining, 34);
+});
+
+test('setForceSSL errors propagate after loadFreeCertificate succeeds', async () => {
+  const manifest = validManifest();
+  const body = JSON.stringify({
+    ref: 'refs/tags/2026.12.26',
+    after: COMMIT_SHA,
+    repository: { full_name: 'zimme/example-deploy' },
+  });
+  const res = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    async (url, init = {}) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/mc/apps/app-1' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ containerTemplates: [{ imageRegistryId: '1156' }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/10' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 10, Hostnames: [{ Value: 'mgmt.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/11' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 11, Hostnames: [{ Value: 'app.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/dnszone/20') {
+        return new Response(JSON.stringify({ Id: 20, Records: [] }), { status: 200 });
+      }
+      if (url.endsWith('/setForceSSL')) {
+        return new Response('boom', { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  );
+  assert.equal(res.status, 500);
+  const json = await res.json();
+  assert.match(json.error, /setForceSSL failed \(HTTP 500\)/);
+});
+
+test('redactSecrets scrubs token prefixes and env secrets from error responses', async () => {
+  const sampleBny = 'bnyscpd' + '_AbCdEfGh123456';
+  const samplePat = 'github_pat' + '_12345678_secret';
+  const sampleGhp = 'ghp' + '_1234567890abcdef';
+  const sampleGho = 'gho' + '_1234567890abcdef';
+  const sampleGhs = 'ghs' + '_1234567890abcdef';
+  const sampleGhu = 'ghu' + '_1234567890abcdef';
+  const sampleGhr = 'ghr' + '_1234567890abcdef';
+  const rawSecret = 'custom-secret-value-xyz';
+
+  const redacted = redactSecrets(
+    `tokens ${sampleBny} ${samplePat} ${sampleGhp} ${sampleGho} ${sampleGhs} ${sampleGhu} ${sampleGhr} ${rawSecret}`,
+    [rawSecret],
+  );
+  for (const tok of [sampleBny, samplePat, sampleGhp, sampleGho, sampleGhs, sampleGhu, sampleGhr, rawSecret]) {
+    assert.ok(!redacted.includes(tok), `expected ${tok} to be redacted`);
+  }
+  assert.ok(redactSecrets('x'.repeat(350)).endsWith('...'));
+  assert.equal(redactSecrets('x'.repeat(350)).length, 303);
+
+  const env = baseEnv({
+    BUNNY_API_KEY: 'custom-bunny-secret-key',
+    GITHUB_WEBHOOK_SECRET: 'custom-webhook-secret-value',
+    GITHUB_READ_TOKEN: 'custom-github-read-token',
+  });
+  const body = JSON.stringify({
+    ref: 'refs/tags/2026.12.26',
+    after: COMMIT_SHA,
+    repository: { full_name: 'zimme/example-deploy' },
+  });
+  const res = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body, env.GITHUB_WEBHOOK_SECRET),
+      },
+      body,
+    }),
+    env,
+    async () => {
+      throw new Error(
+        `boom ${env.BUNNY_API_KEY} ${env.GITHUB_WEBHOOK_SECRET} ${env.GITHUB_READ_TOKEN} ${sampleGhp}`,
+      );
+    },
+  );
+  assert.equal(res.status, 500);
+  const text = await res.text();
+  for (const secret of [env.BUNNY_API_KEY, env.GITHUB_WEBHOOK_SECRET, env.GITHUB_READ_TOKEN, sampleGhp]) {
+    assert.ok(!text.includes(secret), 'response leaked secret');
+  }
+  assert.ok(text.includes('[REDACTED]'));
+});
+
+test('reconcile enforces single-region, single-replica, and full Pull Zone policy, and resolveCommitSha validates inputs', async () => {
+  const calls = [];
+  const manifest = validManifest();
+  const body = JSON.stringify({
+    ref: 'refs/tags/2026.12.26',
+    after: COMMIT_SHA,
+    repository: { full_name: 'zimme/example-deploy' },
+  });
+  const res = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    async (url, init = {}) => {
+      calls.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : null });
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify(manifest), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/mc/apps/app-1' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ containerTemplates: [{ imageRegistryId: '1156' }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/10' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 10, Hostnames: [{ Value: 'mgmt.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/pullzone/11' && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ Id: 11, Hostnames: [{ Value: 'app.b-cdn.net', IsSystemHostname: true }] }), { status: 200 });
+      }
+      if (url === 'https://api.bunny.net/dnszone/20') {
+        return new Response(JSON.stringify({ Id: 20, Records: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  );
+  assert.equal(res.status, 200);
+  const mcPut = calls.find((c) => c.url === 'https://api.bunny.net/mc/apps/app-1' && c.method === 'PUT');
+  assert.deepEqual(mcPut.body.autoScaling, { min: 1, max: 1 });
+  assert.deepEqual(mcPut.body.regionSettings, {
+    allowedRegionIds: ['SE'],
+    requiredRegionIds: ['SE'],
+    maxAllowedRegions: 1,
+  });
+  for (const pzUrl of ['https://api.bunny.net/pullzone/10', 'https://api.bunny.net/pullzone/11']) {
+    const policyCall = calls.find((c) => c.url === pzUrl && c.method === 'POST');
+    assert.equal(policyCall.body.AddHostHeader, true);
+    assert.equal(policyCall.body.EnableTLS1, false);
+    assert.equal(policyCall.body.EnableTLS1_1, false);
+    assert.equal(policyCall.body.OriginRetries, 0);
+    assert.equal(policyCall.body.OriginRetryConnectionTimeout, false);
+    assert.equal(policyCall.body.OriginRetry5XXResponses, false);
+    assert.equal(policyCall.body.OriginRetryResponseTimeout, false);
+    assert.equal(policyCall.body.CacheControlMaxAgeOverride, 0);
+    assert.equal(policyCall.body.CacheControlPublicMaxAgeOverride, 0);
+    assert.equal(policyCall.body.EnableSmartCache, false);
+    assert.equal(policyCall.body.CacheErrorResponses, false);
+    assert.equal(policyCall.body.EnableCacheSlice, false);
+    assert.equal(policyCall.body.IgnoreQueryStrings, false);
+  }
+
+  await assert.rejects(() =>
+    resolveCommitSha('push', { after: COMMIT_SHA }, '1.0.0', 'invalid-repo', fetch, ''),
+  );
+  await assert.rejects(() =>
+    resolveCommitSha('push', { after: '0'.repeat(40) }, '1.0.0', 'zimme/example-deploy', fetch, ''),
+  );
+  assert.equal(
+    await resolveCommitSha('push', { after: COMMIT_SHA }, '1.0.0', 'zimme/example-deploy', fetch, ''),
+    COMMIT_SHA,
+  );
+  assert.equal(await verifySignature('hello', 'sha256=' + 'a'.repeat(63), SECRET), false);
+  assert.equal(await verifySignature('hello', 'sha256=' + 'z'.repeat(64), SECRET), false);
 });

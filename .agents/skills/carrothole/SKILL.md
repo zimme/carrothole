@@ -29,7 +29,7 @@ Always pass `--json` so output is structured and unambiguous. State defaults to 
 carrothole status --json
 ```
 
-- **If unpaired or pending:** pause and ask the human to run `carrothole login <domain>` (optionally with `--label <name>`) in their own interactive terminal, independently verify the host fingerprint, and approve the device in the owner dashboard with the exact grants needed (e.g., `trustedHttpZone` for automatic dev subdomains, or exact HTTP hostnames / TCP / UDP ports). **Never** request or handle passkeys, private keys, Bunny API keys, or offline owner proofs.
+- **If unpaired or pending:** pause and ask the human to run `carrothole login <domain>` (optionally with `--label <name>`) in their own interactive terminal, verify the host fingerprint, and approve the device in the owner dashboard with the exact grants needed (never request passkeys, private keys, API keys, or offline owner proofs).
 - **If active, check connector:** make sure one connector is running using the same state directory: either in the foreground via `carrothole connector` (tries QUIC if advertised and falls back to WSS; or pass `--wss` / `--quic`) or persistently in the background via `carrothole service install [--state-dir <path>] [--transport auto|quic|wss]` (`launchd` on macOS, `systemd --user` on Linux; inspect or remove with `carrothole service status --json` and `carrothole service uninstall --json`).
 
 ## 3. Expose a service (webhooks, dev APIs, homelab)
@@ -69,9 +69,3 @@ carrothole stop --all --json
 ## 5. Declarative production & homelab routes
 
 For long-lived Compose or Kubernetes services (zero-downtime atomic HTTP origin replacement, automatic withdrawal), use `carrothole-controller` with Compose labels or Kubernetes Gateway API objects. See `docs/controllers.md`.
-
-## Safety boundaries
-
-- Origins default to loopback (`127.0.0.1`). Private-network origins require explicit opt-in and a matching owner grant.
-- Never ask for or log Bunny API keys, owner keys, offline proofs, passkey responses, cookies, or local service/state secrets.
-- Never bypass fingerprint verification or owner approval.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# O01 delivery contract: reproducible locked build, toolchain pin, no Deno
+# O01 delivery contract: reproducible locked build, toolchain pin, no second JS
 # runtime dependency, no unreviewed dependency sources. Never weaken.
 set -eu
 fail() { echo "check-delivery: $*" >&2; exit 1; }
@@ -40,12 +40,12 @@ done
 # Only targets that CI builds may be claimed: no extra targets in the toolchain file.
 ! grep -q '^targets' rust-toolchain.toml || fail "rust-toolchain.toml claims targets CI does not build"
 
-# No Deno runtime dependency in the Rust build, and no build scripts.
+# No second JS runtime dependency in the Rust build, and no build scripts.
 [ ! -e build.rs ] || fail "build.rs is not allowed"
 ! grep -q 'build-dependencies' Cargo.toml || fail "build-dependencies are not allowed"
 pattern=$(printf 'de%s' 'no')
 if grep -rIiq "$pattern" Cargo.toml Cargo.lock rust-toolchain.toml src tests/*.rs; then
-  fail "Rust sources must not reference the Deno runtime"
+  fail "Rust sources must not reference a second JS runtime"
 fi
 
 # Dependencies come from the locked registry only.

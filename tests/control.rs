@@ -1186,3 +1186,385 @@ fn hex_decode_str(text: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
         .collect()
 }
+
+#[test]
+fn openapi_contract_matches_api_routes() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn parse_openapi_paths(yaml: &str) -> BTreeSet<String> {
+        let mut in_paths = false;
+        let mut paths = BTreeSet::new();
+        for line in yaml.lines() {
+            let trimmed = line.trim_end();
+            if !in_paths {
+                if trimmed == "paths:" {
+                    in_paths = true;
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !trimmed.starts_with(' ') {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("  /")
+                && let Some(path) = rest.strip_suffix(':')
+                && !path.contains(' ')
+            {
+                paths.insert(format!("/{path}"));
+            }
+        }
+        assert!(
+            !paths.is_empty(),
+            "parsed zero paths from control.openapi.yaml"
+        );
+        paths
+    }
+
+    fn skip_rust_string(bytes: &[u8], start: usize) -> usize {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else if bytes[i] == b'"' {
+                return i + 1;
+            } else {
+                i += 1;
+            }
+        }
+        bytes.len()
+    }
+
+    fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut j = start + 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'"') {
+            return None;
+        }
+        j += 1;
+        while j < bytes.len() {
+            if bytes[j] == b'"' {
+                let mut k = 0;
+                while k < hashes && bytes.get(j + 1 + k) == Some(&b'#') {
+                    k += 1;
+                }
+                if k == hashes {
+                    return Some(j + 1 + hashes);
+                }
+            }
+            j += 1;
+        }
+        Some(bytes.len())
+    }
+
+    fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start + 1) == Some(&b'\\') {
+            let mut j = start + 2;
+            while j < bytes.len() && j < start + 10 {
+                if bytes[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+            None
+        } else if bytes.get(start + 1).is_some() && bytes.get(start + 2) == Some(&b'\'') {
+            Some(start + 3)
+        } else {
+            None
+        }
+    }
+
+    fn strip_cfg_test_and_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+                continue;
+            }
+            if bytes[i] == b'r'
+                && (bytes.get(i + 1) == Some(&b'"') || bytes.get(i + 1) == Some(&b'#'))
+                && let Some(end) = skip_raw_string(bytes, i)
+            {
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let end = skip_rust_string(bytes, i);
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'\''
+                && let Some(end) = skip_char_literal(bytes, i)
+            {
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+            if src[i..].starts_with("#[cfg(test)]") {
+                let mut j = i + "#[cfg(test)]".len();
+                let mut depth = 0usize;
+                let mut entered = false;
+                while j < bytes.len() {
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'/') {
+                        while j < bytes.len() && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                    } else if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                        j += 2;
+                        let mut cdepth = 1usize;
+                        while j < bytes.len() && cdepth > 0 {
+                            if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                                cdepth += 1;
+                                j += 2;
+                            } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                                cdepth -= 1;
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                    } else if bytes[j] == b'r'
+                        && (bytes.get(j + 1) == Some(&b'"') || bytes.get(j + 1) == Some(&b'#'))
+                        && let Some(end) = skip_raw_string(bytes, j)
+                    {
+                        j = end;
+                    } else if bytes[j] == b'"' {
+                        j = skip_rust_string(bytes, j);
+                    } else if bytes[j] == b'\''
+                        && let Some(end) = skip_char_literal(bytes, j)
+                    {
+                        j = end;
+                    } else if bytes[j] == b'{' {
+                        depth += 1;
+                        entered = true;
+                        j += 1;
+                    } else if bytes[j] == b'}' {
+                        depth = depth.saturating_sub(1);
+                        j += 1;
+                        if entered && depth == 0 {
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn normalize_ws(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut in_str = false;
+        let mut escape = false;
+        let mut pending_space = false;
+        for ch in src.chars() {
+            if in_str {
+                out.push(ch);
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            if ch == '"' {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                in_str = true;
+                out.push(ch);
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                pending_space = true;
+            } else {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn extract_string_literals(src: &str) -> Vec<(usize, String)> {
+        let bytes = src.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'r'
+                && (bytes.get(i + 1) == Some(&b'"') || bytes.get(i + 1) == Some(&b'#'))
+                && let Some(end) = skip_raw_string(bytes, i)
+            {
+                i = end;
+            } else if bytes[i] == b'"' {
+                let start = i;
+                let end = skip_rust_string(bytes, i);
+                out.push((start, src[start + 1..end - 1].to_owned()));
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut BTreeSet<std::path::PathBuf>) {
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.insert(path);
+            }
+        }
+    }
+
+    fn param_for_prefix(prefix: &str) -> &'static str {
+        match prefix {
+            "/api/v1/enrollments/" | "/api/v1/owner/enrollments/" => "{enrollmentId}",
+            "/api/v1/owner/grants/" => "{grantId}",
+            "/api/v1/owner/route-requests/" => "{requestId}",
+            "/api/v1/owner/passkeys/" => "{credentialId}",
+            other => panic!("unmapped .strip_prefix route prefix: {other}"),
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let openapi_yaml = std::fs::read_to_string(root.join("docs/rfcs/control.openapi.yaml"))
+        .expect("read docs/rfcs/control.openapi.yaml");
+    let openapi_routes = parse_openapi_paths(&openapi_yaml);
+
+    let mut source_files = BTreeSet::new();
+    source_files.insert(root.join("src/identity/quic_discovery.rs"));
+    collect_rs_files(&root.join("src/api"), &mut source_files);
+    assert!(
+        source_files.len() >= 8,
+        "expected at least 8 Rust API/discovery files, found {}",
+        source_files.len()
+    );
+
+    let mut api_routes = BTreeSet::new();
+    for path in source_files {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let stripped = strip_cfg_test_and_comments(&raw);
+        let compact = normalize_ws(&stripped);
+
+        for (_, lit) in extract_string_literals(&compact) {
+            if (lit.starts_with("/api/") || lit.starts_with("/.well-known/")) && !lit.ends_with('/')
+            {
+                api_routes.insert(lit);
+            }
+        }
+
+        let needle = ".strip_prefix(\"";
+        let mut pos = 0usize;
+        while let Some(offset) = compact[pos..].find(needle) {
+            let prefix_start = pos + offset + needle.len();
+            let prefix_end = prefix_start + compact[prefix_start..].find('"').unwrap();
+            let prefix = &compact[prefix_start..prefix_end];
+            pos = prefix_end + 1;
+            if !prefix.starts_with("/api/") {
+                continue;
+            }
+            let param = param_for_prefix(prefix);
+
+            // Inspect the expression chain immediately following .strip_prefix("...")
+            let chain_end = compact[pos..]
+                .find([';', '{', '}', ','])
+                .map(|d| pos + d)
+                .unwrap_or(compact.len());
+            let chain = &compact[pos..chain_end];
+            if let Some(suf_idx) = chain.find(".strip_suffix(") {
+                let after = &chain[suf_idx + ".strip_suffix(".len()..];
+                if let Some(lit_rest) = after.strip_prefix('"') {
+                    let suf_end = lit_rest.find('"').unwrap();
+                    let suffix = &lit_rest[..suf_end];
+                    api_routes.insert(format!("{prefix}{param}{suffix}"));
+                } else {
+                    let var_end = after.find(')').unwrap();
+                    let var_name = after[..var_end].trim();
+                    let assign_pat = format!("let {var_name} =");
+                    let assign_start = compact[..prefix_start]
+                        .rfind(&assign_pat)
+                        .unwrap_or_else(|| panic!("missing binding for {var_name} in {rel}"));
+                    let assign_end = assign_start
+                        + compact[assign_start..prefix_start]
+                            .rfind(';')
+                            .unwrap_or(prefix_start - assign_start);
+                    let assign_block = &compact[assign_start..assign_end];
+                    let mut count = 0usize;
+                    for (_, lit) in extract_string_literals(assign_block) {
+                        if lit.starts_with('/') {
+                            api_routes.insert(format!("{prefix}{param}{lit}"));
+                            count += 1;
+                        }
+                    }
+                    assert!(
+                        count > 0,
+                        "expected suffix literals for {var_name} in {rel}"
+                    );
+                }
+            } else {
+                api_routes.insert(format!("{prefix}{param}"));
+            }
+        }
+    }
+
+    let missing_from_openapi: Vec<_> = api_routes.difference(&openapi_routes).collect();
+    let missing_from_api: Vec<_> = openapi_routes.difference(&api_routes).collect();
+    assert!(
+        missing_from_openapi.is_empty(),
+        "Routes handled in src/api/ missing from docs/rfcs/control.openapi.yaml: {missing_from_openapi:?}"
+    );
+    assert!(
+        missing_from_api.is_empty(),
+        "Paths in docs/rfcs/control.openapi.yaml not handled in src/api/: {missing_from_api:?}"
+    );
+}

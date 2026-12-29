@@ -1,7 +1,7 @@
 import { parseDocument } from 'yaml';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../../docs/rfcs/control.openapi.yaml', import.meta.url), 'utf8');
 
@@ -85,4 +85,56 @@ test('synthetic enrollment verifies against its host and derives the agreed phra
   assert.equal(pendingDeviceKey, devicePublicKey);
   assert.equal(phrase, phraseDigest.subarray(0, 8).toString('hex').match(/.{4}/g).join('-'));
   assert.equal(pending.expiresAt - pending.createdAt, 900);
+});
+
+test('all dashboard API routes match control.openapi.yaml', async () => {
+  const dashboardDir = new URL('../../dashboard/', import.meta.url);
+  const files = (await readdir(dashboardDir)).filter((name) => name.endsWith('.js')).sort();
+  assert.ok(files.length > 0, 'expected dashboard JS files');
+
+  const routeRe = /"(\/owner\/[^"]*)"|'(\/owner\/[^']*)'|`(\/owner\/[^`]*)`/g;
+  const extracted = new Set();
+
+  for (const file of files) {
+    const content = await readFile(new URL(file, dashboardDir), 'utf8');
+    for (const match of content.matchAll(routeRe)) {
+      const raw = match[1] ?? match[2] ?? match[3];
+      const withoutQuery = raw.split('?')[0];
+      const normalized = withoutQuery.replace(/\$\{[^}]+\}/g, '{param}');
+      extracted.add(`/api/v1${normalized}`);
+    }
+  }
+
+  assert.ok(
+    extracted.size >= 26,
+    `expected at least 26 extracted dashboard routes, got ${extracted.size}`,
+  );
+
+  const openApiNormalized = new Set(
+    Object.keys(contract.paths).map((p) => p.replace(/\{[^}]+\}/g, '{param}')),
+  );
+
+  let checkedConfirmDeny = false;
+  for (const route of extracted) {
+    if (route === '/api/v1/owner/route-requests/{param}/{param}') {
+      checkedConfirmDeny = true;
+      assert.ok(
+        openApiNormalized.has('/api/v1/owner/route-requests/{param}/confirm'),
+        'missing confirm route in control.openapi.yaml',
+      );
+      assert.ok(
+        openApiNormalized.has('/api/v1/owner/route-requests/{param}/deny'),
+        'missing deny route in control.openapi.yaml',
+      );
+      continue;
+    }
+    assert.ok(
+      openApiNormalized.has(route),
+      `Dashboard route ${route} is not declared in docs/rfcs/control.openapi.yaml`,
+    );
+  }
+  assert.ok(
+    checkedConfirmDeny,
+    'expected /api/v1/owner/route-requests/{param}/{param} dynamic route to be extracted',
+  );
 });

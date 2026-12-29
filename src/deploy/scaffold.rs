@@ -148,6 +148,9 @@ const GITIGNORE: &str = ".env
 *.key
 *.pem
 offline-owner/
+carrothole-owner.json
+*credentials*
+*secret*
 ";
 
 fn write_if_missing(
@@ -198,6 +201,7 @@ pub fn scaffold_repo(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -206,5 +210,56 @@ mod tests {
         assert!(CHECK_YML.contains("^[0-9]+\\.[0-9]+\\.0(-rc\\.[1-9][0-9]*)?$"));
         assert!(CHECK_UPDATES_YML.contains(".version == $latest"));
         assert!(CHECK_UPDATES_YML.contains("^sha256:[0-9a-f]{64}$"));
+    }
+
+    #[test]
+    fn template_repo_assets_match_scaffold_and_validate_example() {
+        let template_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/bunny-deployment");
+
+        let example_text = fs::read_to_string(template_dir.join("carrothole.json.example"))
+            .expect("read template carrothole.json.example");
+        HostManifest::parse_and_validate(&example_text)
+            .expect("template carrothole.json.example must be valid");
+
+        let gitignore =
+            fs::read_to_string(template_dir.join(".gitignore")).expect("read template .gitignore");
+        assert_eq!(gitignore, GITIGNORE);
+
+        let check_updates =
+            fs::read_to_string(template_dir.join(".github/workflows/check-updates.yml"))
+                .expect("read template check-updates.yml");
+        assert_eq!(check_updates, CHECK_UPDATES_YML);
+
+        let template_check = fs::read_to_string(template_dir.join(".github/workflows/check.yml"))
+            .expect("read template check.yml");
+        let template_block = "          if [ ! -f carrothole.json ]; then
+            echo \"Template repo check: validating carrothole.json.example\"
+            cfg=carrothole.json.example
+          else
+            cfg=carrothole.json
+          fi
+          version=$(jq -er '.version' \"$cfg\")
+          if ! printf '%s\\n' \"$version\" | grep -Eq '^[0-9]+\\.[0-9]+\\.0(-rc\\.[1-9][0-9]*)?$'; then
+            echo \"Invalid version in $cfg: $version\" >&2
+            exit 1
+          fi
+          curl -fsSL \"https://raw.githubusercontent.com/zimme/carrothole/$version/scripts/install.sh\" | CARROTHOLE_VERSION=\"$version\" CARROTHOLE_VERIFY_ATTESTATION=1 sh
+          echo \"CARROTHOLE_CONFIG=$cfg\" >> \"$GITHUB_ENV\"
+      - name: Validate manifest
+        run: carrothole --validate \"$CARROTHOLE_CONFIG\"";
+        let scaffold_block = "          version=$(jq -er '.version' carrothole.json)
+          if ! printf '%s\\n' \"$version\" | grep -Eq '^[0-9]+\\.[0-9]+\\.0(-rc\\.[1-9][0-9]*)?$'; then
+            echo \"Invalid version in carrothole.json: $version\" >&2
+            exit 1
+          fi
+          curl -fsSL \"https://raw.githubusercontent.com/zimme/carrothole/$version/scripts/install.sh\" | CARROTHOLE_VERSION=\"$version\" CARROTHOLE_VERIFY_ATTESTATION=1 sh
+      - name: Validate carrothole.json
+        run: carrothole --validate carrothole.json";
+        assert!(
+            template_check.contains(template_block),
+            "template check.yml fallback block drifted"
+        );
+        let normalized = template_check.replace(template_block, scaffold_block);
+        assert_eq!(normalized, CHECK_YML);
     }
 }

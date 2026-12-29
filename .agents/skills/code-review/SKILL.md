@@ -36,6 +36,7 @@ Critically review added or changed Markdown, skills, comments, CLI help, and dia
 - Verify claims, defaults, commands, and links match the owning code.
 - Keep one home per fact (link instead of duplicating inventories or procedures).
 - Reject development-journey narration, rotting status annotations, and stale branding.
+- Challenge newly added or existing prose-only guardrails whenever a type, lint, test, contract check, or `scripts/check-*.sh` gate (plus a mutation witness in `scripts/check-rust.sh` for security controls) can enforce the rule mechanically instead, and require trimming redundant prose once the deterministic check lands.
 
 ## Evidence and reporting
 

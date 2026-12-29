@@ -57,36 +57,23 @@ while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
 
 ## WebSocket hosts and GitOps pruning
 
-- **`websocket_hosts` in `carrothole.json`:** Optional array of up to 128 exact
-  lowercase FQDNs that must be a strict subset of `application_hostnames` (never
-  `carrothole.<domain>` and no wildcards or duplicates). When non-empty, reconciliation
-  sets `CARROTHOLE_WEBSOCKET_HOSTS` on the host container and enables `EnableWebSockets`
-  on the application Pull Zone; when empty, `EnableWebSockets` stays `false` on the
-  application Pull Zone.
-- **Hostname and DNS pruning:** Reconciliation removes custom hostnames from the
-  application Pull Zone that are no longer in `application_hostnames` (deleting TLS
-  certificates before removing hostnames) and deletes orphaned `carrothole-managed`
-  DNS CNAME records. It preserves `IsSystemHostname` / `IsManagedHostname` entries,
-  `carrothole.<domain>`, `worker_dns_zone_domain` subtrees, `carrothole:v1:` worker
-  records, user-created DNS records, and all application Pull Zone hostnames when
-  `provisioning.mode` is `"integrated"` without a Bunny DNS zone.
+`carrothole --validate carrothole.json` enforces `websocket_hosts` rules (optional strict subset of `application_hostnames`, max 128). Reconciliation updates `EnableWebSockets` on the application Pull Zone accordingly and safely prunes orphaned custom hostnames and `carrothole-managed` DNS CNAME records while preserving system, management, worker, and un-zoned integrated hostnames.
 
 ## Commands
 
-- **Initial setup (full Day-0 scaffold + Bunny host + Edge Script GitOps):**
+Pass `--help` with each operator command for full flags:
+
+- **Initial setup:**
   `carrothole --initial-setup --domain <domain> --region <REGION> --bunny-profile <profile> --repo <owner/repo> --json`
-  (add `--channel rc --version <ver>` only when opting into a release candidate; add
-  `--public-repo` for public repos; add `--no-gitops` to skip the Edge Script; add
-  `--scaffold-only` to generate files without touching Bunny or GitHub).
 - **Offline validation (no secrets):**
   `carrothole --validate carrothole.json --json`
 - **Read-only live plan:**
   `carrothole --deploy carrothole.json --plan --bunny-profile <profile> --json`
 - **Manual convergence:**
   `carrothole --deploy carrothole.json --plan-hash <sha256:...> --bunny-profile <profile> --json`
-- **Rotate private-repo GitHub read token:**
+- **Rotate GitHub read token:**
   `carrothole --initial-setup --set-github-token --bunny-profile <profile> --repo <owner/repo>`
-- **Upgrade GitOps Edge Script deployer only (keeps secrets and host untouched):**
+- **Upgrade GitOps Edge Script only:**
   `carrothole --initial-setup --update-gitops --bunny-profile <profile>`
 
 ## Security boundaries

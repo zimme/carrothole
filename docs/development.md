@@ -6,7 +6,7 @@ with Docker. For an interactive checkout, run `sh .devcontainer/initialize.sh`,
 `docker compose exec --user vscode development bash`. Run `docker compose down` when finished.
 The production smoke test uses a separate per-worktree project.
 
-Rust builds the host and connector without Node or Deno. The host embeds the
+Rust builds the host and connector without Node or any external JS runtime. The host embeds the
 browser's ES modules directly. Run the isolated JavaScript checks with Docker
 from the checkout. CI uses Node 26.15.0 LTS for those checks only. They type-check
 dashboard JSDoc with no emitted code and exercise the modules. The locked test

@@ -21,11 +21,10 @@ Put each fact in one owning document and link there from everywhere else.
 
 - Describe **current reality**, not the repository's development journey. Avoid "previously", "now", "no longer", PR numbers, or status labels like "implemented!" in durable docs; name the live mechanism instead.
 - Link to authoritative sources rather than copying command lists, env var catalogs, or schema tables into multiple documents.
-- Use relative Markdown links that resolve to real files and real `#heading-anchor` fragments. `sh scripts/check-product.sh` validates both.
+- Use relative Markdown links.
 - Separate task tutorials from lookup references when both are substantial.
 - Preserve exact domain terminology established in [`architecture.md`](architecture.md) and [`protocol.md`](protocol.md); do not invent synonyms.
 - Never include real credentials, live customer hostnames, private state paths, or generated artifacts.
-- Avoid em dashes; use colons, commas, or separate sentences. `sh scripts/check-product.sh` enforces this outside fenced code blocks.
 
 ## Decision records (`docs/decisions/`)
 
@@ -42,5 +41,5 @@ Never rewrite an `Accepted` decision record into its opposite. To change a decis
 
 ## RFCs (`docs/rfcs/`)
 
-- [`control.openapi.yaml`](rfcs/control.openapi.yaml) is the live HTTP control API specification and must stay in sync with `src/api/`.
+- [`control.openapi.yaml`](rfcs/control.openapi.yaml) declares the live HTTP control API (contract-tested against `src/api/` and `dashboard/`).
 - Numbered RFCs (`0001-*.md`, `0002-*.md`) record design contracts; update factual paths or links when code moves, or supersede them with a new RFC when the design changes materially.

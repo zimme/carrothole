@@ -21,11 +21,73 @@ import process from "node:process";
 const BUNNY_API = "https://api.bunny.net";
 const DNS_TYPE_CNAME = 2;
 const DNS_TTL = 60;
+const MAX_WEBHOOK_BYTES = 1024 * 1024;
+const MAX_API_RESPONSE_BYTES = 1024 * 1024;
+const MAX_MANIFEST_BYTES = 128 * 1024;
+const BUNNY_SUBREQUEST_LIMIT = 50;
 const RESERVED_WORKER_LABELS = new Set(["carrothole", "quic", "www", "mail"]);
 const SHA40_RE = /^[0-9a-f]{40}$/;
 const ZERO_SHA = "0".repeat(40);
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REDACT_TOKEN_RE = /\b(?:bnyscpd_|github_pat_|ghp_|gho_|ghs_|ghu_|ghr_)[A-Za-z0-9_-]{8,}\b/g;
+
+export class SubrequestBudgetExhaustedError extends Error {
+  constructor(message = "Bunny Edge Script subrequest budget exhausted.") {
+    super(message);
+    this.name = "SubrequestBudgetExhaustedError";
+  }
+}
+
+export class PayloadTooLargeError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+export class SubrequestBudget {
+  #used = 0;
+  #limit;
+
+  constructor(limit = BUNNY_SUBREQUEST_LIMIT) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error("Subrequest budget limit must be a positive integer.");
+    }
+    this.#limit = limit;
+  }
+
+  get used() {
+    return this.#used;
+  }
+
+  get remaining() {
+    return this.#limit - this.#used;
+  }
+
+  consume(count = 1) {
+    if (!Number.isSafeInteger(count) || count < 1) {
+      throw new Error("Subrequest consume count must be a positive integer.");
+    }
+    if (this.remaining < count) {
+      throw new SubrequestBudgetExhaustedError();
+    }
+    this.#used += count;
+  }
+}
+
+export function redactSecrets(input, extraSecrets = []) {
+  let out = String(input ?? "").replaceAll(REDACT_TOKEN_RE, "[REDACTED]");
+  for (const secret of extraSecrets) {
+    if (secret && secret.length >= 6) {
+      out = out.replaceAll(secret, "[REDACTED]");
+    }
+  }
+  if (out.length > 300) {
+    out = `${out.slice(0, 300)}...`;
+  }
+  return out;
+}
 
 // Isolate-local delivery anti-replay cache (bounded in-memory V8 Map per Edge Script isolate).
 // Across cold starts, isolate restarts, or multi-PoP routing, a signed GitHub delivery can be
@@ -52,8 +114,8 @@ export class SeenDeliveries {
   record(deliveryId) {
     const currentTime = this.now();
     this.prune(currentTime);
-    const key = deliveryId.toLowerCase();
-    if (this.entries.has(key)) {
+    const key = deliveryId.trim().toLowerCase();
+    if (!key || this.entries.has(key)) {
       return false;
     }
     while (this.entries.size >= this.maxEntries) {
@@ -81,7 +143,10 @@ function isValidRepo(repo) {
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: {
+      "Cache-Control": "no-store",
+      "Content-Type": "application/json; charset=utf-8",
+    },
   });
 }
 
@@ -215,17 +280,24 @@ export function validateManifest(manifest) {
   };
 }
 
-function timingSafeEqualHex(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+function constantTimeEqual(left, right) {
+  const encoder = new TextEncoder();
+  const leftBytes = encoder.encode(left);
+  const rightBytes = encoder.encode(right);
+  const length = Math.max(leftBytes.length, rightBytes.length);
+  let diff = leftBytes.length ^ rightBytes.length;
+  for (let i = 0; i < length; i += 1) {
+    diff |= (leftBytes[i] ?? 0) ^ (rightBytes[i] ?? 0);
   }
   return diff === 0;
 }
 
 export async function verifySignature(rawBody, signatureHeader, secret) {
   if (!secret || typeof signatureHeader !== "string" || !signatureHeader.startsWith("sha256=")) {
+    return false;
+  }
+  const presented = signatureHeader.slice("sha256=".length);
+  if (!/^[0-9a-f]{64}$/i.test(presented)) {
     return false;
   }
   const enc = new TextEncoder();
@@ -238,7 +310,7 @@ export async function verifySignature(rawBody, signatureHeader, secret) {
   );
   const sig = await crypto.subtle.sign("HMAC", key, enc.encode(rawBody));
   const hex = Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
-  return timingSafeEqualHex(hex, signatureHeader.slice("sha256=".length));
+  return constantTimeEqual(hex, presented.toLowerCase());
 }
 
 const SEMVER_TAG =
@@ -269,22 +341,84 @@ function extractDeployTag(event, payload, tagPrefix) {
   return isVersionTag(tag) ? tag : null;
 }
 
-async function bunnyApi(fetchImpl, apiKey, method, path, body) {
+async function readBoundedBytes(message, maxBytes, label) {
+  const contentLength = message.headers?.get("content-length");
+  if (contentLength && /^\d+$/.test(contentLength)) {
+    if (Number(contentLength) > maxBytes) {
+      await message.body?.cancel();
+      throw new PayloadTooLargeError(
+        `${label} exceeds maximum allowed size of ${maxBytes} bytes.`,
+      );
+    }
+  }
+
+  if (!message.body) {
+    return new Uint8Array(0);
+  }
+  const reader = message.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new PayloadTooLargeError(
+          `${label} exceeds maximum allowed size of ${maxBytes} bytes.`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+async function bunnyApi(fetchImpl, apiKey, method, path, body, budget = new SubrequestBudget()) {
+  budget.consume();
   const headers = {
     AccessKey: apiKey,
     Accept: "application/json",
   };
-  const init = { method, headers, signal: AbortSignal.timeout(8000) };
+  const init = {
+    method,
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+  };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
   const res = await fetchImpl(`${BUNNY_API}${path}`, init);
   if (!res.ok) {
-    throw new Error(`Bunny API ${method} ${path} failed (HTTP ${res.status})`);
+    await res.body?.cancel();
+    throw new Error(
+      redactSecrets(`Bunny API ${method} ${path} failed (HTTP ${res.status})`, [apiKey]),
+    );
   }
-  const text = await res.text();
-  return text.trim() ? JSON.parse(text) : null;
+  if (res.status === 204) {
+    await res.body?.cancel();
+    return null;
+  }
+  const bytes = await readBoundedBytes(
+    res,
+    MAX_API_RESPONSE_BYTES,
+    `Bunny API ${method} ${path} response`,
+  );
+  const text = new TextDecoder().decode(bytes).trim();
+  return text ? JSON.parse(text) : null;
 }
 
 function systemCdnHostname(pz) {
@@ -352,37 +486,79 @@ function pullzonePolicy(websockets) {
   };
 }
 
-export async function fetchManifest(fetchImpl, repo, ref, token) {
+export async function fetchManifest(
+  fetchImpl,
+  repo,
+  ref,
+  token,
+  budget = new SubrequestBudget(),
+) {
   if (!isValidRepo(repo)) {
     throw new Error("invalid repository");
   }
   if (!isCommitSha(ref)) {
     throw new Error("manifest ref must be a non-zero 40-hex commit SHA");
   }
+  budget.consume();
   const url = `https://api.github.com/repos/${repo}/contents/carrothole.json?ref=${ref}`;
   const headers = {
     Accept: "application/vnd.github.raw+json",
     "User-Agent": "carrothole-deployer",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(5000) });
-  if (!res.ok) throw new Error(`failed to fetch carrothole.json at ${ref} (HTTP ${res.status})`);
-  return JSON.parse(await res.text());
+  const res = await fetchImpl(url, {
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`failed to fetch carrothole.json at ${ref} (HTTP ${res.status})`);
+  }
+  const bytes = await readBoundedBytes(res, MAX_MANIFEST_BYTES, "carrothole.json");
+  return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-async function githubApiJson(fetchImpl, url, token) {
+async function githubApiJson(fetchImpl, url, token, budget = new SubrequestBudget()) {
+  budget.consume();
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "carrothole-deployer",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(5000) });
-  if (!res.ok) throw new Error(`GitHub API request failed (HTTP ${res.status})`);
-  return JSON.parse(await res.text());
+  const res = await fetchImpl(url, {
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`GitHub API request failed (HTTP ${res.status})`);
+  }
+  const bytes = await readBoundedBytes(res, MAX_MANIFEST_BYTES, "GitHub API response");
+  const parsed = JSON.parse(new TextDecoder().decode(bytes));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("GitHub API returned an invalid JSON object");
+  }
+  return parsed;
 }
 
-async function resolveCommitSha(event, payload, tag, repo, fetchImpl, token) {
+export async function resolveCommitSha(
+  event,
+  payload,
+  tag,
+  repo,
+  fetchImpl,
+  token,
+  budget = new SubrequestBudget(),
+) {
+  if (!isValidRepo(repo)) {
+    throw new Error("invalid repository");
+  }
   if (event === "push") {
+    if (!isCommitSha(payload?.after)) {
+      throw new Error("missing or invalid commit sha");
+    }
     return payload.after;
   }
   if (event === "release") {
@@ -393,6 +569,7 @@ async function resolveCommitSha(event, payload, tag, repo, fetchImpl, token) {
       fetchImpl,
       `https://api.github.com/repos/${repo}/git/ref/tags/${encodeURIComponent(tag)}`,
       token,
+      budget,
     );
     if (refData?.object?.type === "commit" && isCommitSha(refData.object.sha)) {
       return refData.object.sha;
@@ -402,6 +579,7 @@ async function resolveCommitSha(event, payload, tag, repo, fetchImpl, token) {
         fetchImpl,
         `https://api.github.com/repos/${repo}/git/tags/${refData.object.sha}`,
         token,
+        budget,
       );
       if (tagData?.object?.type === "commit" && isCommitSha(tagData.object.sha)) {
         return tagData.object.sha;
@@ -420,7 +598,7 @@ function recordFqdn(domain, name) {
   return `${trimmed}.${dom}`;
 }
 
-async function reconcile(fetchImpl, env, manifest) {
+async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget()) {
   const apiKey = env.BUNNY_API_KEY;
   const appId = env.CARROTHOLE_APP_ID;
   const mgmtPzId = Number(env.CARROTHOLE_MGMT_PZ_ID);
@@ -432,9 +610,9 @@ async function reconcile(fetchImpl, env, manifest) {
 
   const actions = [];
   const [app, mgmtPz, appPz] = await Promise.all([
-    bunnyApi(fetchImpl, apiKey, "GET", `/mc/apps/${appId}`),
-    bunnyApi(fetchImpl, apiKey, "GET", `/pullzone/${mgmtPzId}`),
-    bunnyApi(fetchImpl, apiKey, "GET", `/pullzone/${appPzId}`),
+    bunnyApi(fetchImpl, apiKey, "GET", `/mc/apps/${appId}`, undefined, budget),
+    bunnyApi(fetchImpl, apiKey, "GET", `/pullzone/${mgmtPzId}`, undefined, budget),
+    bunnyApi(fetchImpl, apiKey, "GET", `/pullzone/${appPzId}`, undefined, budget),
   ]);
   const appCdn = systemCdnHostname(appPz);
   const mgmtCdn = systemCdnHostname(mgmtPz);
@@ -487,22 +665,23 @@ async function reconcile(fetchImpl, env, manifest) {
     containerTemplates: [container],
   };
 
-  await bunnyApi(fetchImpl, apiKey, "PUT", `/mc/apps/${appId}`, desiredApp);
+  await bunnyApi(fetchImpl, apiKey, "PUT", `/mc/apps/${appId}`, desiredApp, budget);
   actions.push(`updated mc_app ${appId} to ${manifest.version}`);
 
-  await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${mgmtPzId}`, pullzonePolicy(true));
+  await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${mgmtPzId}`, pullzonePolicy(true), budget);
   await bunnyApi(
     fetchImpl,
     apiKey,
     "POST",
     `/pullzone/${appPzId}`,
     pullzonePolicy(manifest.websocket_hosts.length > 0),
+    budget,
   );
   actions.push("hardened management and application pull zones");
 
   const dnsZone =
     manifest.manage_dns && dnsZoneId
-      ? await bunnyApi(fetchImpl, apiKey, "GET", `/dnszone/${dnsZoneId}`)
+      ? await bunnyApi(fetchImpl, apiKey, "GET", `/dnszone/${dnsZoneId}`, undefined, budget)
       : null;
 
   for (const [pzId, pz, cdn, hosts] of [
@@ -511,7 +690,14 @@ async function reconcile(fetchImpl, env, manifest) {
   ]) {
     for (const host of hosts) {
       if (!hasHostname(pz, host)) {
-        await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${pzId}/addHostname`, { Hostname: host });
+        await bunnyApi(
+          fetchImpl,
+          apiKey,
+          "POST",
+          `/pullzone/${pzId}/addHostname`,
+          { Hostname: host },
+          budget,
+        );
         actions.push(`added hostname ${host}`);
       }
       if (dnsZone && cdn) {
@@ -530,41 +716,77 @@ async function reconcile(fetchImpl, env, manifest) {
           Comment: "carrothole-managed",
         };
         if (!existing) {
-          await bunnyApi(fetchImpl, apiKey, "PUT", `/dnszone/${dnsZoneId}/records`, recBody);
+          await bunnyApi(
+            fetchImpl,
+            apiKey,
+            "PUT",
+            `/dnszone/${dnsZoneId}/records`,
+            recBody,
+            budget,
+          );
           actions.push(`created dns ${host}`);
         } else if (existing.Type !== DNS_TYPE_CNAME || existing.Value?.toLowerCase() !== cdn.toLowerCase()) {
-          await bunnyApi(fetchImpl, apiKey, "POST", `/dnszone/${dnsZoneId}/records/${existing.Id}`, recBody);
+          await bunnyApi(
+            fetchImpl,
+            apiKey,
+            "POST",
+            `/dnszone/${dnsZoneId}/records/${existing.Id}`,
+            recBody,
+            budget,
+          );
           actions.push(`updated dns ${host}`);
         }
       }
       const entry = (pz?.Hostnames ?? []).find((h) => h.Value?.toLowerCase() === host.toLowerCase());
       if (!entry?.HasCertificate) {
+        let certOk = false;
         try {
+          budget.consume();
           const res = await fetchImpl(
             `${BUNNY_API}/pullzone/loadFreeCertificate?hostname=${encodeURIComponent(host)}`,
             {
               headers: { AccessKey: apiKey },
+              redirect: "error",
               signal: AbortSignal.timeout(25000),
             },
           );
+          await res.body?.cancel();
           if (res.ok) {
-            await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${pzId}/setForceSSL`, {
-              Hostname: host,
-              ForceSSL: true,
-            });
-            actions.push(`issued tls and enabled ForceSSL for ${host}`);
+            certOk = true;
           } else {
             actions.push(`tls pending ${host} (HTTP ${res.status})`);
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof SubrequestBudgetExhaustedError) throw err;
           actions.push(`tls pending ${host}`);
         }
+        if (certOk) {
+          await bunnyApi(
+            fetchImpl,
+            apiKey,
+            "POST",
+            `/pullzone/${pzId}/setForceSSL`,
+            {
+              Hostname: host,
+              ForceSSL: true,
+            },
+            budget,
+          );
+          actions.push(`issued tls and enabled ForceSSL for ${host}`);
+        }
       } else if (!entry?.ForceSSL) {
-        await bunnyApi(fetchImpl, apiKey, "POST", `/pullzone/${pzId}/setForceSSL`, {
-          Hostname: host,
-          ForceSSL: true,
-        });
-      actions.push(`enabled ForceSSL for ${host}`);
+        await bunnyApi(
+          fetchImpl,
+          apiKey,
+          "POST",
+          `/pullzone/${pzId}/setForceSSL`,
+          {
+            Hostname: host,
+            ForceSSL: true,
+          },
+          budget,
+        );
+        actions.push(`enabled ForceSSL for ${host}`);
       }
     }
   }
@@ -598,14 +820,28 @@ async function reconcile(fetchImpl, env, manifest) {
         continue;
       }
       if (entry.HasCertificate === true) {
-        await bunnyApi(fetchImpl, apiKey, "DELETE", `/pullzone/${appPzId}/removeCertificate`, {
-          Hostname: entry.Value,
-        });
+        await bunnyApi(
+          fetchImpl,
+          apiKey,
+          "DELETE",
+          `/pullzone/${appPzId}/removeCertificate`,
+          {
+            Hostname: entry.Value,
+          },
+          budget,
+        );
         actions.push(`removed certificate for ${entry.Value}`);
       }
-      await bunnyApi(fetchImpl, apiKey, "DELETE", `/pullzone/${appPzId}/removeHostname`, {
-        Hostname: entry.Value,
-      });
+      await bunnyApi(
+        fetchImpl,
+        apiKey,
+        "DELETE",
+        `/pullzone/${appPzId}/removeHostname`,
+        {
+          Hostname: entry.Value,
+        },
+        budget,
+      );
       actions.push(`removed hostname ${entry.Value}`);
     }
   }
@@ -615,7 +851,14 @@ async function reconcile(fetchImpl, env, manifest) {
       if (rec.Type !== DNS_TYPE_CNAME || rec.Comment !== "carrothole-managed") continue;
       const fqdn = recordFqdn(manifest.domain, rec.Name);
       if (fqdn !== mgmtHostLower && !desiredAppHosts.has(fqdn)) {
-        await bunnyApi(fetchImpl, apiKey, "DELETE", `/dnszone/${dnsZoneId}/records/${rec.Id}`);
+        await bunnyApi(
+          fetchImpl,
+          apiKey,
+          "DELETE",
+          `/dnszone/${dnsZoneId}/records/${rec.Id}`,
+          undefined,
+          budget,
+        );
         actions.push(`deleted orphaned dns ${fqdn}`);
       }
     }
@@ -628,19 +871,31 @@ export async function handleRequest(
   env,
   fetchImpl = fetch,
   seenDeliveries = defaultSeenDeliveries,
+  budget = new SubrequestBudget(),
 ) {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/healthz") {
     return jsonResponse(200, { ok: true });
   }
   if (request.method !== "POST" || url.pathname !== "/webhook") {
+    await request.body?.cancel();
     return jsonResponse(404, { ok: false, error: "not found" });
   }
   const deliveryId = request.headers.get("x-github-delivery");
   if (!deliveryId || !UUID_RE.test(deliveryId)) {
+    await request.body?.cancel();
     return jsonResponse(400, { ok: false, error: "invalid delivery id" });
   }
-  const rawBody = await request.text();
+  let rawBody;
+  try {
+    const bodyBytes = await readBoundedBytes(request, MAX_WEBHOOK_BYTES, "Webhook payload");
+    rawBody = new TextDecoder().decode(bodyBytes);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return jsonResponse(413, { ok: false, error: "payload too large" });
+    }
+    throw err;
+  }
   const sig = request.headers.get("x-hub-signature-256");
   const valid = await verifySignature(rawBody, sig, env.GITHUB_WEBHOOK_SECRET);
   if (!valid) {
@@ -654,7 +909,11 @@ export async function handleRequest(
   }
   let payload;
   try {
-    payload = JSON.parse(rawBody);
+    const parsed = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonResponse(400, { ok: false, error: "invalid json" });
+    }
+    payload = parsed;
   } catch {
     return jsonResponse(400, { ok: false, error: "invalid json" });
   }
@@ -679,15 +938,17 @@ export async function handleRequest(
       expectedRepo,
       fetchImpl,
       env.GITHUB_READ_TOKEN,
+      budget,
     );
     const rawManifest = await fetchManifest(
       fetchImpl,
       expectedRepo,
       commitSha,
       env.GITHUB_READ_TOKEN,
+      budget,
     );
     const manifest = validateManifest(rawManifest);
-    const actions = await reconcile(fetchImpl, env, manifest);
+    const actions = await reconcile(fetchImpl, env, manifest, budget);
     return jsonResponse(200, {
       ok: true,
       tag,
@@ -696,10 +957,16 @@ export async function handleRequest(
       actions,
     });
   } catch (err) {
-    return jsonResponse(500, {
-      ok: false,
-      error: err instanceof Error ? err.message : "reconciliation failed",
-    });
+    const secrets = [
+      env.BUNNY_API_KEY,
+      env.GITHUB_WEBHOOK_SECRET,
+      env.GITHUB_READ_TOKEN,
+    ].filter(Boolean);
+    const message = err instanceof Error
+      ? redactSecrets(err.message, secrets)
+      : "reconciliation failed";
+    const status = err instanceof SubrequestBudgetExhaustedError ? 503 : 500;
+    return jsonResponse(status, { ok: false, error: message });
   }
 }
 

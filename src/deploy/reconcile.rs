@@ -1934,4 +1934,59 @@ mod tests {
         let p = plan(&integrated_manifest, &mut integrated_mock).unwrap();
         assert!(!p.actions.iter().any(|a| a.action == "remove"));
     }
+
+    #[test]
+    fn hardens_single_region_single_replica_and_pullzone_policy() {
+        let manifest = test_manifest();
+        let mut mock = MockBunny::new();
+        let first_plan = plan(&manifest, &mut mock).unwrap();
+        apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            Some(&first_plan.plan_hash),
+            &[Duration::ZERO, Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+
+        let app = &mock.apps[0];
+        assert_eq!(app["runtimeType"], "Shared");
+        assert_eq!(app["autoScaling"]["min"], 1);
+        assert_eq!(app["autoScaling"]["max"], 1);
+        assert_eq!(app["regionSettings"]["maxAllowedRegions"], 1);
+        assert_eq!(app["regionSettings"]["allowedRegionIds"], json!(["SE"]));
+        assert_eq!(app["regionSettings"]["requiredRegionIds"], json!(["SE"]));
+        assert_eq!(
+            app["containerTemplates"][0]["volumeMounts"][0]["mountPath"],
+            "/data"
+        );
+        for probe in ["liveness", "readiness", "startup"] {
+            assert_eq!(
+                app["containerTemplates"][0]["probes"][probe]["httpGet"]["request"]["path"],
+                "/healthz"
+            );
+            assert_eq!(
+                app["containerTemplates"][0]["probes"][probe]["httpGet"]["request"]["portNumber"],
+                8080
+            );
+        }
+
+        for (idx, expected_ws) in [(0usize, false), (1usize, true)] {
+            let pz = &mock.pullzones[idx];
+            assert_eq!(pz["EnableWebSockets"], expected_ws);
+            assert_eq!(pz["AddHostHeader"], true);
+            assert_eq!(pz["EnableTLS1"], false);
+            assert_eq!(pz["EnableTLS1_1"], false);
+            assert_eq!(pz["OriginRetries"], 0);
+            assert_eq!(pz["OriginRetryConnectionTimeout"], false);
+            assert_eq!(pz["OriginRetry5XXResponses"], false);
+            assert_eq!(pz["OriginRetryResponseTimeout"], false);
+            assert_eq!(pz["CacheControlMaxAgeOverride"], 0);
+            assert_eq!(pz["CacheControlPublicMaxAgeOverride"], 0);
+            assert_eq!(pz["EnableSmartCache"], false);
+            assert_eq!(pz["CacheErrorResponses"], false);
+            assert_eq!(pz["EnableCacheSlice"], false);
+            assert_eq!(pz["IgnoreQueryStrings"], false);
+        }
+    }
 }

@@ -1393,6 +1393,21 @@ sed -e 's/| "true-client-ip"/| "x-disabled-true-client-ip"/' \
 require_failed_test strips_proxy_client_ip_and_via_headers --test http_bridge
 cp src/http_bridge.rs "$work/src/http_bridge.rs"
 
+# Deployment policy: single region, single replica, legacy TLS off, Host header forwarded.
+sed 's/"maxAllowedRegions": 1/"maxAllowedRegions": 2/' \
+  src/deploy/reconcile.rs > "$work/src/deploy/reconcile.rs"
+require_failed_test deploy::reconcile::tests::hardens_single_region_single_replica_and_pullzone_policy --lib
+sed 's/"max": 1/"max": 2/' \
+  src/deploy/reconcile.rs > "$work/src/deploy/reconcile.rs"
+require_failed_test deploy::reconcile::tests::hardens_single_region_single_replica_and_pullzone_policy --lib
+sed 's/"EnableTLS1": false/"EnableTLS1": true/' \
+  src/deploy/reconcile.rs > "$work/src/deploy/reconcile.rs"
+require_failed_test deploy::reconcile::tests::hardens_single_region_single_replica_and_pullzone_policy --lib
+sed 's/"AddHostHeader": true/"AddHostHeader": false/' \
+  src/deploy/reconcile.rs > "$work/src/deploy/reconcile.rs"
+require_failed_test deploy::reconcile::tests::hardens_single_region_single_replica_and_pullzone_policy --lib
+cp src/deploy/reconcile.rs "$work/src/deploy/reconcile.rs"
+
 # O02: a skipped or removed witness must not pass silently.
 declared=$(grep -c '^require_failed_test ' "$0")
 [ "$rejected" -ge 260 ] && [ "$rejected" -eq "$declared" ] || {

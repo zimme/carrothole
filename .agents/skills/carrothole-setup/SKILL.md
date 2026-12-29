@@ -57,78 +57,33 @@ Once approved:
 
 ## Post-setup handoff to the user
 
-Once live verification passes, give the user concise step-by-step instructions for:
+Once live verification passes, guide the user to:
 
-1. **Backing up the offline owner key:** back up `~/.config/carrothole/offline-owner`
-   privately offline, and keep `~/.config/carrothole` out of any dotfiles repo.
-2. **Claiming ownership (registering the first owner passkey):**
-   - Open `https://carrothole.<domain>`, expand **Register the first owner passkey**,
-     and click **Create registration challenge**.
-   - In a private terminal, run `carrothole owner-passkey` (no extra env var needed).
-   - Paste the single-line challenge JSON, compare the displayed host fingerprint, type
-     `yes`, and paste the returned one-time signature back into the browser form to
-     register the passkey.
-   - Click **Continue with passkey** to sign in.
-3. **Pairing a device and exposing a local service:**
-   - Run `carrothole login <domain>` in a private terminal, verify the host fingerprint
-     and pairing phrase, and approve the device in the dashboard.
-   - Start `carrothole connector` and expose a local service (for example
-     `carrothole http 3000`).
+1. Back up `~/.config/carrothole/offline-owner` privately offline (keep `~/.config/carrothole` out of dotfiles).
+2. Register their first owner passkey at `https://carrothole.<domain>` using `carrothole owner-passkey` in a private terminal.
+3. Pair a device with `carrothole login <domain>`, approve it in the dashboard, start `carrothole connector`, and expose a service (for example `carrothole http 3000`).
 
-For Day-1+ config changes and upgrades in the deployment repo, recommend CalVer tags
-(`YYYY.MM.DD` or `YYYY.MM.DD.N` for same-day deploys; SemVer tags are also accepted)
-while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
+For Day-1+ updates in the deployment repo, recommend CalVer tags (`YYYY.MM.DD` or `YYYY.MM.DD.N`; SemVer tags also work) while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`. See [workflow.md](references/workflow.md) for detailed Day-1+, dashboard-fallback, and rollback procedures.
 
 ## WebSocket hosts and GitOps pruning
 
-- **`websocket_hosts` in `carrothole.json`:** Optional array of up to 128 exact
-  lowercase FQDNs that must be a strict subset of `application_hostnames` (never
-  `carrothole.<domain>` and no wildcards or duplicates). When non-empty, reconciliation
-  sets `CARROTHOLE_WEBSOCKET_HOSTS` on the host container and enables `EnableWebSockets`
-  on the application Pull Zone; when empty, `EnableWebSockets` stays `false` on the
-  application Pull Zone.
-- **Hostname and DNS pruning:** Reconciliation removes custom hostnames from the
-  application Pull Zone that are no longer in `application_hostnames` (deleting TLS
-  certificates before removing hostnames) and deletes orphaned `carrothole-managed`
-  DNS CNAME records. It preserves `IsSystemHostname` / `IsManagedHostname` entries,
-  `carrothole.<domain>`, `worker_dns_zone_domain` subtrees, `carrothole:v1:` worker
-  records, user-created DNS records, and all application Pull Zone hostnames when
-  `provisioning.mode` is `"integrated"` without a Bunny DNS zone.
+`carrothole --validate carrothole.json` enforces `websocket_hosts` rules (optional strict subset of `application_hostnames`, max 128); see `docs/deployment.md` for Pull Zone `EnableWebSockets` and safe DNS/hostname pruning behavior.
 
 ## Hidden operator commands
 
-Everyday `carrothole --help` stays focused on tunneling. Operator commands are:
+Everyday `carrothole --help` stays focused on tunneling (pass `--help` with each flag below for full options):
 
-- **Full Day-0 setup (scaffold + Bunny host + pull-based Edge Script GitOps):**
-  `carrothole --initial-setup --domain <domain> --region <REGION> --bunny-profile <profile> --repo <owner/repo> --json`
-  (optional flags: `--channel rc --version <ver>`, `--digest <sha256:...>`,
-  `--public-repo`, `--skip-github-token`, `--skip-webhook`, `--no-gitops`,
-  `--scaffold-only`, `--no-browser`, `--owner-state-dir <path>`).
-- **Offline manifest validation (secret-free):**
-  `carrothole --validate carrothole.json --json`
-- **Read-only live plan:**
-  `carrothole --deploy carrothole.json --plan --bunny-profile <profile> --json`
-- **Manual convergence:**
-  `carrothole --deploy carrothole.json --plan-hash <sha256:...> --bunny-profile <profile> --json`
-- **Rotate private-repo GitHub read token:**
-  `carrothole --initial-setup --set-github-token --bunny-profile <profile> --repo <owner/repo>`
-- **Upgrade GitOps Edge Script deployer only (keeps secrets and host untouched):**
-  `carrothole --initial-setup --update-gitops --bunny-profile <profile>`
+- **Day-0 setup:** `carrothole --initial-setup --domain <domain> --region <REGION> --bunny-profile <profile> --repo <owner/repo> --json`
+- **Offline validation:** `carrothole --validate carrothole.json --json`
+- **Read-only plan:** `carrothole --deploy carrothole.json --plan --bunny-profile <profile> --json`
+- **Manual convergence:** `carrothole --deploy carrothole.json --plan-hash <sha256:...> --bunny-profile <profile> --json`
+- **Rotate GitHub read token:** `carrothole --initial-setup --set-github-token --bunny-profile <profile> --repo <owner/repo>`
+- **Upgrade GitOps Edge Script only:** `carrothole --initial-setup --update-gitops --bunny-profile <profile>`
 
 ## Leak-free secret boundary
 
-- All secret generation (`POST /apikey/scoped`, random `GITHUB_WEBHOOK_SECRET`),
-  encrypted write-only Edge Script secret uploads, GitHub webhook registration (via
-  `gh api --input -` stdin), and private-repo `GITHUB_READ_TOKEN` capture (one-shot
-  loopback browser form or echo-off TTY prompt) happen inside the compiled
-  `carrothole` binary.
-- Never run secret-producing shell commands (`bunny config show`,
-  `bunny storage zones credentials`, or raw `POST /apikey/scoped` in shell).
-- Never query, inspect, or use any Bunny CLI profile other than the single profile
-  explicitly authorized by the user.
-- GitHub holds only public `carrothole.json` and the webhook URL/HMAC secret; zero
-  Bunny API keys live in GitHub.
-- The running Carrothole host container holds zero `MagicContainers.Update` permissions.
+- All secret minting, encrypted Edge Script uploads, webhook registration, and private-repo `GITHUB_READ_TOKEN` capture stay inside the compiled `carrothole` binary.
+- Never run secret-producing shell pipes (`bunny config show`, `bunny storage zones credentials`, raw `POST /apikey/scoped`) or inspect any Bunny CLI profile not explicitly authorized by the user.
+- GitHub holds only public `carrothole.json` and the webhook URL/HMAC secret; the host container holds zero `MagicContainers.Update` permissions.
 - Every release `version` must be paired with its SLSA-verified `image_digest`.
-- Reject any handoff containing secrets or private keys; use only
-  [handoff-schema.md](references/handoff-schema.md).
+- Reject any handoff containing secrets or private keys; use only [handoff-schema.md](references/handoff-schema.md).

@@ -72,3 +72,73 @@ fn instructions_are_offline_and_do_not_echo_environment_credentials() {
     assert!(!instructions.contains("secret-owner-key"));
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn operator_help_flags_stay_in_sync_and_do_not_leak_env_secrets() {
+    let run_help = |flag: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_carrothole"))
+            .args([flag, "--help"])
+            .env("CARROTHOLE_STATE_DIR", "/secret/state-path")
+            .env("CARROTHOLE_OWNER_PUBLIC_KEY", "secret-owner-key")
+            .env("BUNNYNET_API_KEY", "secret-bunny-key")
+            .env("GITHUB_TOKEN", "secret-github-token")
+            .output()
+            .expect("run operator help");
+        assert!(
+            output.status.success(),
+            "{flag} --help failed: {:?}",
+            output.status
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{flag} --help wrote to stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).expect("help is UTF-8");
+        for secret in [
+            "/secret/state-path",
+            "secret-owner-key",
+            "secret-bunny-key",
+            "secret-github-token",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "{flag} --help leaked env secret {secret}"
+            );
+        }
+        text
+    };
+
+    let initial_setup = run_help("--initial-setup");
+    for required in [
+        "--domain",
+        "--region",
+        "--channel",
+        "--bunny-profile",
+        "--repo",
+        "--update-gitops",
+        "--set-github-token",
+        "--json",
+    ] {
+        assert!(
+            initial_setup.contains(required),
+            "--initial-setup --help missing {required}"
+        );
+    }
+
+    let deploy = run_help("--deploy");
+    for required in ["--plan", "--plan-hash", "--bunny-profile", "--json"] {
+        assert!(
+            deploy.contains(required),
+            "--deploy --help missing {required}"
+        );
+    }
+
+    let validate = run_help("--validate");
+    for required in ["carrothole.json", "--json"] {
+        assert!(
+            validate.contains(required),
+            "--validate --help missing {required}"
+        );
+    }
+}
