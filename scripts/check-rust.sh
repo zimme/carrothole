@@ -21,7 +21,7 @@ cargo build --locked --bins
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp Cargo.toml Cargo.lock "$work/"
-cp -R src dashboard "$work/"
+cp -R src dashboard templates "$work/"
 mkdir "$work/tests"
 cp tests/*.rs "$work/tests/"
 
