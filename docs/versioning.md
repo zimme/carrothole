@@ -23,8 +23,8 @@ A stable release closes that candidate line. Never move a tag or overwrite an as
 1. Set the package version in `Cargo.toml`, update the matching `Cargo.lock` entry,
    and run the [validation gates](development.md). Review and merge to main.
 2. Wait for successful [CI](../.github/workflows/ci.yml) for the push to main
-   at that exact commit. The platform jobs (`production-image`, `connector-arm64`,
-   `cli-darwin-arm64`, `cli-windows-amd64`) keep the tested container images, native
+   at that exact commit. The platform jobs (`build-linux-amd64`, `build-linux-arm64`,
+   `build-macos-arm64`, `build-windows-amd64`) keep the tested container images, native
    binaries/archives (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`),
    and deployment template inputs in four immutable Actions artifacts tied to that exact
    CI run and attempt for 30 days. Verify the Release environment requires human

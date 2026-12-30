@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   prepare:
+    name: "Verify CI Inputs"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -53,6 +54,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
+    name: "Publish Release & Images"
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 90

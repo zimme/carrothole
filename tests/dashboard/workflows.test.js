@@ -15,6 +15,12 @@ for (const directory of ['.github/workflows/', 'templates/bunny-deployment/.gith
       assert.ok(workflow.on && workflow.jobs);
       assert.ok(!Object.hasOwn(workflow.on, 'pull_request_target'));
       for (const job of Object.values(workflow.jobs)) {
+        if (directory === '.github/workflows/' && file !== 'copilot-setup-steps.yml') {
+          assert.ok(
+            typeof job.name === 'string' && job.name.trim().length > 0,
+            `${path} job must define a non-empty name`,
+          );
+        }
         for (const step of [job, ...(job.steps ?? [])]) {
           if (step.uses?.startsWith('devcontainers/ci@')) {
             assert.equal(step.env?.TMPDIR, '${{ github.workspace }}/.devcontainer/.tmp');
@@ -23,7 +29,7 @@ for (const directory of ['.github/workflows/', 'templates/bunny-deployment/.gith
         }
       }
       if (file === 'ci.yml') {
-        const steps = workflow.jobs['production-image'].steps;
+        const steps = workflow.jobs['build-linux-amd64'].steps;
         const build = steps.findIndex((step) => step.run?.includes('sh scripts/check-image.sh'));
         const save = steps.findIndex((step) => step.run?.includes('sh scripts/prepare-release-inputs.sh'));
         const upload = steps.findIndex((step) => step.uses?.startsWith('actions/upload-artifact@'));

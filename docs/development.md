@@ -40,10 +40,10 @@ split waits for a dependency boundary that needs it. The toolchain is pinned in
 
 | Target | Built & verified in CI | Artifacts |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | `rust`, `production-image` | `carrothole-host`, `carrothole`, `carrothole-controller`, `carrothole-linux-amd64.tar.gz`, host & connector images |
-| `aarch64-unknown-linux-gnu` | `connector-arm64` | `carrothole-linux-arm64.tar.gz`, connector image (multi-arch index) |
-| `aarch64-apple-darwin` | `cli-darwin-arm64` | `carrothole-darwin-arm64.tar.gz` (`carrothole`, `carrothole-controller`) |
-| `x86_64-pc-windows-msvc` | `cli-windows-amd64` | `carrothole-windows-amd64.zip` (`carrothole.exe`) |
+| `x86_64-unknown-linux-gnu` | `rust-tests`, `build-linux-amd64` | `carrothole-host`, `carrothole`, `carrothole-controller`, `carrothole-linux-amd64.tar.gz`, host & connector images |
+| `aarch64-unknown-linux-gnu` | `build-linux-arm64` | `carrothole-linux-arm64.tar.gz`, connector image (multi-arch index) |
+| `aarch64-apple-darwin` | `build-macos-arm64` | `carrothole-darwin-arm64.tar.gz` (`carrothole`, `carrothole-controller`) |
+| `x86_64-pc-windows-msvc` | `build-windows-amd64` | `carrothole-windows-amd64.zip` (`carrothole.exe`) |
 
 `carrothole-host` and `carrothole-provision` remain Unix/Linux host binaries; the Windows
 build ships the `carrothole.exe` CLI and connector using Windows SID ACLs and
@@ -187,7 +187,7 @@ requests publish nothing.
 
 | Required check (job id)                 | Command                            | Fails on                                                                                                                                                 |
 | --------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rust`                                  | `sh scripts/check-rust.sh`         | format, clippy warnings, test failures, `Cargo.lock` drift after a locked build, a mutation that survives or a skipped witness, delivery-contract breaks |
+| `rust-tests`                            | `sh scripts/check-rust.sh`         | format, clippy warnings, test failures, `Cargo.lock` drift after a locked build, a mutation that survives or a skipped witness, delivery-contract breaks |
 | `supply-chain`                          | `sh scripts/check-supply-chain.sh` | RustSec advisory or yanked crate, license outside the `deny.toml` allowlist, non-crates.io or git source, wildcard requirement, malformed lockfile       |
 | `workflow-policy`                       | `sh scripts/check-workflows.sh`    | an action not pinned to a full commit SHA, missing `permissions`, secrets, `pull_request_target` or write permissions in pull request workflows          |
 | `secret-scan`                           | `sh scripts/check-secrets.sh`      | private keys, Bunny API keys, GitHub tokens; prints file names only                                          |
