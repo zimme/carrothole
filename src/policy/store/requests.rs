@@ -186,6 +186,69 @@ impl Store {
 
     // ---- Device requests ----
 
+    /// Compute the effective route lifetime for a device wire request without
+    /// modifying policy state. Replays keep their stored lifetime so existing
+    /// operation IDs never trigger `PolicyError::Conflict`. New persistent routes
+    /// request the matching grant's full `max_lifetime` (capped at
+    /// `MAX_ROUTE_LIFETIME`) instead of a hardcoded 1-hour expiry, while
+    /// interactive temporary routes remain capped at 1 hour.
+    pub(crate) fn wire_route_lifetime(
+        &self,
+        enrollment: &EnrollmentId,
+        operation: Option<&OperationId>,
+        spec: &RouteSpec,
+        reserved: &Reserved,
+        now: u64,
+    ) -> u64 {
+        const DEFAULT_TEMPORARY_LIFETIME: u64 = 3600;
+        let conn = self.reader();
+        if let Some(op) = operation
+            && let Ok(Some(existing)) = conn
+                .query_row(
+                    "SELECT lifetime FROM route_requests WHERE enrollment = ?1 AND operation = ?2",
+                    params![enrollment.as_bytes().as_slice(), op.as_bytes().as_slice()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            && existing > 0
+        {
+            return (existing as u64).min(crate::policy::MAX_ROUTE_LIFETIME);
+        }
+        let Ok(grants) = active_grants(conn, Some(enrollment)) else {
+            return DEFAULT_TEMPORARY_LIFETIME;
+        };
+        let protocol = spec.public.protocol();
+        let candidates: Vec<&GrantView> = grants
+            .iter()
+            .filter(|g| g.spec.expires_at > now)
+            .filter(|g| !matches!(g.spec.scope, GrantScope::HttpDynamic(_)))
+            .filter(|g| g.spec.scope.protocol() == protocol)
+            .filter(|g| match (&spec.public, &g.spec.scope) {
+                (PublicRequest::Http(Some(name)), GrantScope::Http(granted)) => name == granted,
+                (PublicRequest::Tcp(Some(port)), GrantScope::Tcp(range))
+                | (PublicRequest::Udp(Some(port)), GrantScope::Udp(range)) => range.contains(*port),
+                _ => true,
+            })
+            .collect();
+        let matched = match candidates.as_slice() {
+            [] => trusted_http_grant(conn, enrollment, &grants, reserved, &spec.public).ok(),
+            [only] => Some(*only),
+            _ => None,
+        };
+        let Some(grant) = matched.filter(|g| g.spec.expires_at > now) else {
+            return DEFAULT_TEMPORARY_LIFETIME;
+        };
+        let grant_max = grant
+            .spec
+            .max_lifetime
+            .clamp(1, crate::policy::MAX_ROUTE_LIFETIME);
+        if spec.persistent {
+            grant_max
+        } else {
+            DEFAULT_TEMPORARY_LIFETIME.min(grant_max)
+        }
+    }
+
     /// A device asks for one exact route. `device` must be the key A05 authenticated
     /// for this session; a different key sees [`PolicyError::NotFound`]. A replay of
     /// the same operation returns the stored request; any changed field is a
@@ -1004,4 +1067,142 @@ fn check_http_replacement(
         return Err(PolicyError::QuotaExceeded);
     }
     Ok((host, spec, intent, e, grant))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::identity::{HostIdentity, SEED_LEN};
+    use crate::store::open_host_state;
+    use std::time::Duration;
+
+    struct Fixed(u8);
+    impl Entropy for Fixed {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), crate::identity::EntropyUnavailable> {
+            buf.fill(self.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wire_route_lifetime_respects_persistent_grants_and_preserves_replays() {
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("ch-lt-{}", crate::identity::hex(&nonce)));
+        let mut state =
+            open_host_state(&dir.join("state"), &mut Fixed(5), Duration::from_secs(1)).unwrap();
+        let now = 1_800_000_000u64;
+        let enr = EnrollmentId([0xaa; 16]);
+        let dev = HostIdentity::from_seed(&zeroize::Zeroizing::new([7; SEED_LEN]))
+            .unwrap()
+            .public_key();
+        let long_grant = [0x11u8; 16];
+        let short_grant = [0x22u8; 16];
+        let replay_op = OperationId::from_bytes([0x33; 16]);
+        let new_op = OperationId::from_bytes([0x44; 16]);
+        let thirty_days = 30 * 86_400u64;
+
+        state
+            .store
+            .transaction(|tx| {
+                let conn = tx.connection();
+                conn.execute(
+                    "INSERT INTO enrollments (id, public_key, label, status, created_at, revision)
+                     VALUES (?1, ?2, 'box', 'active', 1, 2)",
+                    params![enr.as_bytes().as_slice(), dev.as_bytes().as_slice()],
+                )?;
+                conn.execute(
+                    "INSERT INTO grants (id, enrollment, revision, status, protocol, hostname,
+                         consent, private_network, persistent, max_lifetime, quota, created_at, expires_at)
+                     VALUES (?1, ?2, 1, 'active', 'http', 'ha.example.com', 'automatic', 0, 1, ?3, 1, 1, ?4)",
+                    params![
+                        long_grant.as_slice(),
+                        enr.as_bytes().as_slice(),
+                        thirty_days as i64,
+                        (now + 365 * 86_400) as i64
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO grants (id, enrollment, revision, status, protocol, hostname,
+                         consent, private_network, persistent, max_lifetime, quota, created_at, expires_at)
+                     VALUES (?1, ?2, 2, 'active', 'http', 'short.example.com', 'automatic', 0, 0, 1800, 1, 1, ?3)",
+                    params![
+                        short_grant.as_slice(),
+                        enr.as_bytes().as_slice(),
+                        (now + 365 * 86_400) as i64
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO route_requests (id, digest, enrollment, grant_id, operation, intent,
+                         policy_revision, protocol, hostname, scheme, address, port, private_network,
+                         persistent, lifetime, status, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?2, 2, 'http', 'ha.example.com', 'http',
+                         x'7f000001', 8123, 0, 1, 3600, 'approved', 1, ?6)",
+                    params![
+                        [0x55u8; 16].as_slice(),
+                        [0x66u8; 32].as_slice(),
+                        enr.as_bytes().as_slice(),
+                        long_grant.as_slice(),
+                        replay_op.as_bytes().as_slice(),
+                        (now - 60) as i64
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE route_requests SET status = 'expired' WHERE id = ?1",
+                    [[0x55u8; 16].as_slice()],
+                )?;
+                Ok::<_, PolicyError>(())
+            })
+            .unwrap();
+
+        let reserved = Reserved::new(
+            Hostname::parse("example.com").unwrap(),
+            Hostname::parse("carrothole.example.com").unwrap(),
+            vec![],
+            vec![],
+        );
+        let ha_persist = RouteSpec {
+            public: PublicRequest::Http(Some(Hostname::parse("ha.example.com").unwrap())),
+            destination: Destination::Http("127.0.0.1:8123".parse().unwrap()),
+            private_network: false,
+            persistent: true,
+            lifetime: 3600,
+        };
+        let ha_temp = RouteSpec {
+            persistent: false,
+            ..ha_persist.clone()
+        };
+        let short_temp = RouteSpec {
+            public: PublicRequest::Http(Some(Hostname::parse("short.example.com").unwrap())),
+            persistent: false,
+            ..ha_persist.clone()
+        };
+
+        assert_eq!(
+            state
+                .store
+                .wire_route_lifetime(&enr, Some(&new_op), &ha_persist, &reserved, now),
+            thirty_days
+        );
+        assert_eq!(
+            state
+                .store
+                .wire_route_lifetime(&enr, Some(&replay_op), &ha_persist, &reserved, now),
+            3600
+        );
+        assert_eq!(
+            state
+                .store
+                .wire_route_lifetime(&enr, Some(&new_op), &ha_temp, &reserved, now),
+            3600
+        );
+        assert_eq!(
+            state
+                .store
+                .wire_route_lifetime(&enr, Some(&new_op), &short_temp, &reserved, now),
+            1800
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

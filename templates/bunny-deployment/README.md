@@ -58,6 +58,13 @@ Pass `--public-repo` for public deployment repositories (no GitHub read token ne
    `carrothole connector` (or install it persistently with `carrothole service install`),
    and expose a service (for example `carrothole http 3000`).
 
+Pending device pairings and per-route confirmation prompts expire quickly (15 minutes).
+Active grants last up to 1 year and individual routes up to 30 days. For always-on
+servers running `carrothole-controller` (Docker Compose or Kubernetes), enable
+**Persistent routes** and pick suitable limits under **Advanced limits**; the
+controller automatically renews expired persistent routes while an active grant covers
+the hostname.
+
 ## Day 1+ changes (declarative GitOps)
 
 1. Edit `carrothole.json` (version, `image_digest`, `channel`, `application_hostnames`,

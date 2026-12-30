@@ -155,6 +155,10 @@
               <dt>Temporary vs Persistent</dt>
               <dd>Temporary tunnels disappear when the connector stops. Persistent routes keep their public name or port reserved while the device is offline.</dd>
             </div>
+            <div>
+              <dt>Approvals vs Lifetimes</dt>
+              <dd>Pending pairing requests and per-route confirmation prompts expire quickly (15 minutes). Active grants last up to 1 year and individual routes up to 30 days. Always-on controllers renew expired persistent routes automatically while the grant stays active.</dd>
+            </div>
           </dl>
         </details>
         <div class="dashboard-grid">
@@ -332,13 +336,16 @@
                   <option value="86400" selected>1 day</option>
                   <option value="604800">7 days</option>
                   <option value="2592000">30 days</option>
+                  <option value="31536000">1 year</option>
                 </select>
                 <label for="grant-route-lifetime">Maximum lifetime for each route</label>
                 <select id="grant-route-lifetime">
                   <option value="3600" selected>1 hour</option>
                   <option value="86400">1 day</option>
                   <option value="604800">7 days</option>
+                  <option value="2592000">30 days</option>
                 </select>
+                <small>Approval prompts expire in 15 minutes. For always-on persistent servers, pick a longer grant expiry and route lifetime.</small>
                 <label for="grant-quota">Open route requests allowed</label>
                 <input id="grant-quota" type="number" min="1" max="64" value="1" required>
                 <label class="check">
@@ -423,7 +430,9 @@
                     <option value="3600" selected>1 hour</option>
                     <option value="86400">1 day</option>
                     <option value="604800">7 days</option>
+                    <option value="2592000">30 days</option>
                   </select>
+                  <small>Pairing and per-route confirmation prompts expire in 15 minutes. For always-on Docker Compose or Kubernetes controllers, choose a longer grant expiry and route lifetime.</small>
                   <label for="approval-quota">Max active tunnels allowed per hostname or port</label>
                   <input id="approval-quota" type="number" min="1" max="64" value="1" required>
                 </div>

@@ -65,6 +65,11 @@ test('grant form defaults to exact, temporary, loopback-only confirmed access', 
   assert.match(html, /<option value="confirm" selected>Confirm each route request<\/option>/);
   assert.match(html, /<option value="86400" selected>1 day<\/option>/);
   assert.match(html, /<option value="3600" selected>1 hour<\/option>/);
+  assert.match(html, /id="grant-expiry">[\s\S]*?<option value="31536000">1 year<\/option>/);
+  assert.match(html, /id="grant-route-lifetime">[\s\S]*?<option value="2592000">30 days<\/option>/);
+  assert.match(html, /id="approval-lifetime">[\s\S]*?<option value="2592000">30 days<\/option>/);
+  assert.match(html, /Approvals vs Lifetimes/);
+  assert.match(app, /\$\("approval-persistent"\)\.addEventListener\("change"/);
   assert.match(html, /id="grant-quota" type="number" min="1" max="64" value="1"/);
   assert.doesNotMatch(html, /id="grant-(?:private|persistent)"[^>]*checked/);
   assert.match(html, /id="grant-review" aria-live="polite"/);

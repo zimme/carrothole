@@ -889,3 +889,160 @@ fn controller_replaces_persistent_http_route_atomically_and_retains_on_refusal()
     assert_eq!(reconciler.state(), [updated]);
     assert!(exec.removed.is_empty());
 }
+
+#[test]
+fn controller_rotates_operation_id_on_expired_released_revoked_and_keeps_denied() {
+    struct Scripted {
+        applied: Vec<ControllerCommand>,
+        responses: std::collections::VecDeque<Result<ApplyState, ()>>,
+    }
+    impl Executor for Scripted {
+        type Failure = ();
+        fn apply(&mut self, command: &ControllerCommand) -> Result<ApplyState, ()> {
+            self.applied.push(command.clone());
+            self.responses.pop_front().unwrap_or(Ok(ApplyState::Active))
+        }
+        fn remove(&mut self, _: &ControllerCommand) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    for terminal in [
+        ApplyState::Expired,
+        ApplyState::Released,
+        ApplyState::Revoked,
+    ] {
+        let mut reconciler = Reconciler::default();
+        let cmd = loopback_command("service", "api", 1);
+        let mut exec = Scripted {
+            applied: vec![],
+            responses: [Ok(terminal), Ok(ApplyState::Active)].into(),
+        };
+        let outcomes = reconciler.reconcile(
+            "project",
+            Snapshot::Complete(vec![cmd.clone()]),
+            &PrivateRoutes::new(),
+            &mut exec,
+        );
+        assert_eq!(exec.applied.len(), 2);
+        assert_eq!(exec.applied[0].attempt, 0);
+        assert_eq!(exec.applied[1].attempt, 1);
+        assert_ne!(exec.applied[0].operation_id, exec.applied[1].operation_id);
+        assert!(outcomes.iter().any(|o| {
+            o.condition == Condition::Programmed && o.message == "route re-established"
+        }));
+        let reloaded = Reconciler::from_state(reconciler.state()).unwrap();
+        assert_eq!(reloaded.state()[0].attempt, 1);
+        assert_eq!(
+            reloaded.state()[0].operation_id,
+            exec.applied[1].operation_id
+        );
+    }
+
+    // When the rotated attempt fails (e.g. missing grant), do not churn operation_id.
+    let mut reconciler = Reconciler::default();
+    let cmd = loopback_command("service", "api", 1);
+    let mut exec = Scripted {
+        applied: vec![],
+        responses: [
+            Ok(ApplyState::Expired),
+            Err(()),
+            Err(()),
+            Ok(ApplyState::Active),
+        ]
+        .into(),
+    };
+    let first = reconciler.reconcile(
+        "project",
+        Snapshot::Complete(vec![cmd.clone()]),
+        &PrivateRoutes::new(),
+        &mut exec,
+    );
+    assert!(first.iter().any(|o| o.condition == Condition::Degraded));
+    assert_eq!(reconciler.state()[0].attempt, 1);
+    let second = reconciler.reconcile(
+        "project",
+        Snapshot::Complete(vec![cmd.clone()]),
+        &PrivateRoutes::new(),
+        &mut exec,
+    );
+    assert!(second.iter().any(|o| o.condition == Condition::Degraded));
+    assert_eq!(reconciler.state()[0].attempt, 1);
+    let third = reconciler.reconcile(
+        "project",
+        Snapshot::Complete(vec![cmd.clone()]),
+        &PrivateRoutes::new(),
+        &mut exec,
+    );
+    assert!(third.iter().any(|o| o.condition == Condition::Programmed));
+    assert_eq!(reconciler.state()[0].attempt, 1);
+
+    // Explicit owner denial never rotates operation_id.
+    let mut reconciler = Reconciler::default();
+    let mut exec = Scripted {
+        applied: vec![],
+        responses: [Ok(ApplyState::Denied), Ok(ApplyState::Active)].into(),
+    };
+    let denied = reconciler.reconcile(
+        "project",
+        Snapshot::Complete(vec![cmd.clone()]),
+        &PrivateRoutes::new(),
+        &mut exec,
+    );
+    assert_eq!(exec.applied.len(), 1);
+    assert_eq!(reconciler.state()[0].attempt, 0);
+    assert!(
+        denied
+            .iter()
+            .any(|o| o.condition == Condition::Denied && o.message == "route denied by owner")
+    );
+}
+
+#[test]
+fn apply_failure_on_complete_snapshot_retains_absent_routes_without_discovery_warning() {
+    struct FailSecond {
+        removed: Vec<ControllerCommand>,
+        fail_api: bool,
+    }
+    impl Executor for FailSecond {
+        type Failure = ();
+        fn apply(&mut self, command: &ControllerCommand) -> Result<ApplyState, ()> {
+            if self.fail_api && command.key.route_name == "api" {
+                Err(())
+            } else {
+                Ok(ApplyState::Active)
+            }
+        }
+        fn remove(&mut self, command: &ControllerCommand) -> Result<(), ()> {
+            self.removed.push(command.clone());
+            Ok(())
+        }
+    }
+    let mut reconciler = Reconciler::default();
+    let api = loopback_command("service-a", "api", 1);
+    let web = loopback_command("service-b", "web", 1);
+    let mut exec = FailSecond {
+        removed: vec![],
+        fail_api: false,
+    };
+    reconciler.reconcile(
+        "project",
+        Snapshot::Complete(vec![api.clone(), web]),
+        &PrivateRoutes::new(),
+        &mut exec,
+    );
+    exec.fail_api = true;
+    let outcomes = reconciler.reconcile(
+        "project",
+        Snapshot::Complete(vec![api]),
+        &PrivateRoutes::new(),
+        &mut exec,
+    );
+    assert!(exec.removed.is_empty());
+    assert!(
+        !outcomes
+            .iter()
+            .any(|o| o.message == "discovery incomplete; retained existing routes")
+    );
+    assert!(outcomes.iter().any(|o| o.condition == Condition::Degraded));
+}

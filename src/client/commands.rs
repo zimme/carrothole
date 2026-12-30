@@ -703,7 +703,12 @@ impl LocalRoute {
             }
             _ => return None,
         };
-        let until = Instant::now() + Duration::from_secs(if persistent { 3600 } else { 300 });
+        let until = Instant::now()
+            + Duration::from_secs(if persistent {
+                crate::policy::MAX_ROUTE_LIFETIME
+            } else {
+                300
+            });
         Some(Self {
             source: command.clone(),
             binding: binding.into(),

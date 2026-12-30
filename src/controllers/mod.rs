@@ -166,6 +166,10 @@ pub fn load_private_routes(
     Ok(routes)
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerCommand {
@@ -179,6 +183,10 @@ pub struct ControllerCommand {
     /// generation leaves the exact route unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation_revision: Option<u64>,
+    /// Journal-only retry counter rotated after a terminal host state
+    /// (`expired`, `released`, or `revoked`) so unchanged desired routes recover.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempt: u64,
     /// The API projection intentionally contains only route fields it accepts.
     pub route: RouteDeclaration,
 }
@@ -200,6 +208,32 @@ pub fn operation_id(key: &RouteKey, revision: u64, route: &RouteDeclaration) -> 
     format!("op_{}", crate::identity::hex(&digest[..16]))
 }
 
+pub fn operation_id_for_attempt(
+    key: &RouteKey,
+    revision: u64,
+    route: &RouteDeclaration,
+    attempt: u64,
+) -> String {
+    if attempt == 0 {
+        return operation_id(key, revision, route);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"carrothole-controller-operation-v2\0");
+    hash.update(match key.adapter {
+        Adapter::Compose => b"compose".as_slice(),
+        Adapter::Kubernetes => b"kubernetes".as_slice(),
+    });
+    for field in [&key.scope_id, &key.resource_uid, &key.route_name] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update(revision.to_be_bytes());
+    hash.update(attempt.to_be_bytes());
+    hash.update(serde_json::to_vec(route).unwrap_or_default());
+    let digest = hash.finalize();
+    format!("op_{}", crate::identity::hex(&digest[..16]))
+}
+
 impl ControllerCommand {
     pub fn new(key: RouteKey, revision: u64, route: RouteDeclaration) -> Self {
         let operation_id = operation_id(&key, revision, &route);
@@ -208,7 +242,21 @@ impl ControllerCommand {
             revision,
             operation_id,
             operation_revision: None,
+            attempt: 0,
             route,
+        }
+    }
+
+    pub fn next_attempt(&self) -> Self {
+        let attempt = self.attempt.saturating_add(1);
+        let op_rev = self.operation_revision.unwrap_or(self.revision);
+        Self {
+            key: self.key.clone(),
+            revision: self.revision,
+            operation_id: operation_id_for_attempt(&self.key, op_rev, &self.route, attempt),
+            operation_revision: self.operation_revision,
+            attempt,
+            route: self.route.clone(),
         }
     }
 }
@@ -249,6 +297,9 @@ pub enum ApplyState {
     Pending,
     Active,
     Denied,
+    Expired,
+    Released,
+    Revoked,
 }
 
 pub trait Executor {
@@ -308,7 +359,12 @@ impl Reconciler {
             if operation_revision == 0
                 || operation_revision > command.revision
                 || command.operation_id
-                    != operation_id(&command.key, operation_revision, &command.route)
+                    != operation_id_for_attempt(
+                        &command.key,
+                        operation_revision,
+                        &command.route,
+                        command.attempt,
+                    )
             {
                 return Err(Error::InvalidSnapshot("controller journal invalid".into()));
             }
@@ -484,6 +540,7 @@ impl Reconciler {
                                         message: "route replaced atomically",
                                     });
                                 }
+                                continue;
                             }
                             Ok(ApplyState::Pending) => {
                                 prune_safe = false;
@@ -492,6 +549,7 @@ impl Reconciler {
                                     condition: Condition::PendingApproval,
                                     message: "awaiting owner approval",
                                 });
+                                continue;
                             }
                             Ok(ApplyState::Denied) => {
                                 prune_safe = false;
@@ -500,6 +558,13 @@ impl Reconciler {
                                     condition: Condition::Denied,
                                     message: "route replacement denied by host policy",
                                 });
+                                continue;
+                            }
+                            Ok(
+                                ApplyState::Expired | ApplyState::Released | ApplyState::Revoked,
+                            ) => {
+                                // Predecessor is already terminal; fall through to establish the
+                                // new revision using its fresh operation_id.
                             }
                             Err(_) => {
                                 prune_safe = false;
@@ -508,21 +573,24 @@ impl Reconciler {
                                     condition: Condition::Degraded,
                                     message: "route replacement unavailable",
                                 });
+                                continue;
                             }
                         }
+                    } else {
+                        outcomes.push(Outcome {
+                            key: key.clone(),
+                            condition: Condition::Denied,
+                            message: "route replacement requires host atomic swap",
+                        });
+                        prune_safe = false;
                         continue;
                     }
-                    outcomes.push(Outcome {
-                        key: key.clone(),
-                        condition: Condition::Denied,
-                        message: "route replacement requires host atomic swap",
-                    });
-                    prune_safe = false;
-                    continue;
+                } else {
+                    let revision = old.operation_revision.unwrap_or(old.revision);
+                    command.operation_id.clone_from(&old.operation_id);
+                    command.operation_revision = (revision != command.revision).then_some(revision);
+                    command.attempt = old.attempt;
                 }
-                let revision = old.operation_revision.unwrap_or(old.revision);
-                command.operation_id.clone_from(&old.operation_id);
-                command.operation_revision = (revision != command.revision).then_some(revision);
             }
             // Write intent before the host side effect. A crash or uncertain reply
             // retries the same stable operation ID from this journal.
@@ -566,8 +634,78 @@ impl Reconciler {
                 Ok(ApplyState::Denied) => outcomes.push(Outcome {
                     key: key.clone(),
                     condition: Condition::Denied,
-                    message: "route denied by host policy",
+                    message: "route denied by owner",
                 }),
+                Ok(ApplyState::Expired | ApplyState::Released | ApplyState::Revoked) => {
+                    // Rotate operation_id once per reconcile pass when the prior host
+                    // request ended (expired, released, or revoked) so an active grant
+                    // can re-establish the desired route automatically.
+                    let rotated = command.next_attempt();
+                    let prev_rotated = self.applied.insert(key.clone(), rotated.clone());
+                    if journal_path.is_some_and(|path| save_journal(path, self).is_err()) {
+                        if let Some(old) = prev_rotated {
+                            self.applied.insert(key.clone(), old);
+                        } else {
+                            self.applied.remove(key);
+                        }
+                        prune_safe = false;
+                        outcomes.push(Outcome {
+                            key: key.clone(),
+                            condition: Condition::Degraded,
+                            message: "controller journal unavailable",
+                        });
+                        continue;
+                    }
+                    match executor.apply(&rotated) {
+                        Ok(ApplyState::Active) => outcomes.push(Outcome {
+                            key: key.clone(),
+                            condition: Condition::Programmed,
+                            message: "route re-established",
+                        }),
+                        Ok(ApplyState::Pending) => outcomes.push(Outcome {
+                            key: key.clone(),
+                            condition: Condition::PendingApproval,
+                            message: "awaiting owner approval",
+                        }),
+                        Ok(ApplyState::Denied) => outcomes.push(Outcome {
+                            key: key.clone(),
+                            condition: Condition::Denied,
+                            message: "route denied by owner",
+                        }),
+                        Ok(ApplyState::Expired) => {
+                            prune_safe = false;
+                            outcomes.push(Outcome {
+                                key: key.clone(),
+                                condition: Condition::Degraded,
+                                message: "route expired",
+                            });
+                        }
+                        Ok(ApplyState::Released) => {
+                            prune_safe = false;
+                            outcomes.push(Outcome {
+                                key: key.clone(),
+                                condition: Condition::Degraded,
+                                message: "route released",
+                            });
+                        }
+                        Ok(ApplyState::Revoked) => {
+                            prune_safe = false;
+                            outcomes.push(Outcome {
+                                key: key.clone(),
+                                condition: Condition::Degraded,
+                                message: "route revoked",
+                            });
+                        }
+                        Err(_) => {
+                            prune_safe = false;
+                            outcomes.push(Outcome {
+                                key: key.clone(),
+                                condition: Condition::Degraded,
+                                message: "route request unavailable",
+                            });
+                        }
+                    }
+                }
                 Err(_) => {
                     prune_safe = false;
                     outcomes.push(Outcome {
@@ -617,7 +755,7 @@ impl Reconciler {
                     }),
                 }
             }
-        } else {
+        } else if !snapshot.authoritative() {
             outcomes.push(Outcome {
                 key: RouteKey {
                     adapter: Adapter::Compose,

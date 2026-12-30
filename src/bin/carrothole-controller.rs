@@ -105,13 +105,16 @@ impl DaemonExecutor {
             {
                 PersistentStatus::Active => Ok(ApplyState::Active),
                 PersistentStatus::Awaiting | PersistentStatus::Approved => Ok(ApplyState::Pending),
-                _ => Ok(ApplyState::Denied),
+                PersistentStatus::Denied => Ok(ApplyState::Denied),
+                PersistentStatus::Expired => Ok(ApplyState::Expired),
+                PersistentStatus::Revoked => Ok(ApplyState::Revoked),
+                PersistentStatus::Released => Ok(ApplyState::Released),
             },
             PersistentStatus::Active => Ok(ApplyState::Active),
-            PersistentStatus::Denied
-            | PersistentStatus::Expired
-            | PersistentStatus::Revoked
-            | PersistentStatus::Released => Ok(ApplyState::Denied),
+            PersistentStatus::Denied => Ok(ApplyState::Denied),
+            PersistentStatus::Expired => Ok(ApplyState::Expired),
+            PersistentStatus::Revoked => Ok(ApplyState::Revoked),
+            PersistentStatus::Released => Ok(ApplyState::Released),
         }
     }
 
@@ -174,25 +177,38 @@ impl DaemonExecutor {
                         PersistentStatus::Awaiting | PersistentStatus::Approved => {
                             Ok(ApplyState::Pending)
                         }
-                        _ => Ok(ApplyState::Denied),
+                        PersistentStatus::Denied => Ok(ApplyState::Denied),
+                        PersistentStatus::Expired => Ok(ApplyState::Expired),
+                        PersistentStatus::Revoked => Ok(ApplyState::Revoked),
+                        PersistentStatus::Released => Ok(ApplyState::Released),
                     },
-                    _ => Ok(ApplyState::Denied),
+                    PersistentStatus::Awaiting => Ok(ApplyState::Pending),
+                    PersistentStatus::Denied => Ok(ApplyState::Denied),
+                    PersistentStatus::Expired => Ok(ApplyState::Expired),
+                    PersistentStatus::Revoked => Ok(ApplyState::Revoked),
+                    PersistentStatus::Released => Ok(ApplyState::Released),
                 }
             }
             PersistentStatus::Approved => {
                 let started = self
                     .runtime
                     .block_on(commands::start_persistent(&self.config, old_request))?;
-                if started != PersistentStatus::Active {
-                    return Ok(ApplyState::Denied);
+                match started {
+                    PersistentStatus::Active => self.submit_replace(old_request, new_op, new_route),
+                    PersistentStatus::Awaiting | PersistentStatus::Approved => {
+                        Ok(ApplyState::Pending)
+                    }
+                    PersistentStatus::Denied => Ok(ApplyState::Denied),
+                    PersistentStatus::Expired => Ok(ApplyState::Expired),
+                    PersistentStatus::Revoked => Ok(ApplyState::Revoked),
+                    PersistentStatus::Released => Ok(ApplyState::Released),
                 }
-                self.submit_replace(old_request, new_op, new_route)
             }
             PersistentStatus::Active => self.submit_replace(old_request, new_op, new_route),
-            PersistentStatus::Awaiting
-            | PersistentStatus::Denied
-            | PersistentStatus::Expired
-            | PersistentStatus::Revoked => Ok(ApplyState::Denied),
+            PersistentStatus::Awaiting => Ok(ApplyState::Pending),
+            PersistentStatus::Denied => Ok(ApplyState::Denied),
+            PersistentStatus::Expired => Ok(ApplyState::Expired),
+            PersistentStatus::Revoked => Ok(ApplyState::Revoked),
         }
     }
 

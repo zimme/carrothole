@@ -1772,6 +1772,9 @@ for (
 $("grant-form").addEventListener("submit", submitGrant);
 $("approval-form").addEventListener("submit", submitApproval);
 $("approval-form").addEventListener("input", refreshApproval);
+$("approval-persistent").addEventListener("change", () => {
+  if ($("approval-persistent").checked) $("approval-advanced").open = true;
+});
 $("approval-trusted").addEventListener("click", () => chooseAccess(true));
 $("approval-restricted").addEventListener("click", () => chooseAccess(false));
 $("approval-add-host").addEventListener("click", addApprovalHost);

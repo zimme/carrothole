@@ -60,9 +60,29 @@ For Day-1+ config changes and upgrades in the deployment repo, recommend CalVer 
 (`YYYY.MM.DD` or `YYYY.MM.DD.N` for same-day deploys; SemVer tags are also accepted)
 while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
 
+## Device grants and persistent services
+
+When explaining device approval and tunnel lifetimes to the user:
+
+- **Approval prompts are short-lived (15 minutes):** pending device pairings and
+  per-route confirmation prompts expire quickly by design so unattended requests never
+  linger.
+- **Active grants and route lifetimes are separate:** when approving an always-on
+  server running `carrothole-controller` (Docker Compose or Kubernetes), enable
+  **Persistent routes**, review **Advanced limits** (which opens automatically), and
+  choose an appropriate **Grant expires after** (up to `1 year`) and **Maximum
+  lifetime for each route** (up to `30 days`) so the server does not lose access after
+  24 hours.
+- **Automatic recovery:** `carrothole-controller` automatically rotates and
+  re-establishes persistent routes when a route lifetime expires, is released, or is
+  revoked, as long as an active grant covers the hostname. Explicit owner denials are
+  not retried automatically.
+
 ## WebSocket hosts and GitOps pruning
 
 `carrothole --validate carrothole.json` enforces `websocket_hosts` rules (optional strict subset of `application_hostnames`, max 128). Reconciliation updates `EnableWebSockets` on the application Pull Zone accordingly and safely prunes orphaned custom hostnames and `carrothole-managed` DNS records (PZ and legacy CNAME) while preserving system, management, worker, and un-zoned integrated hostnames.
+
+Note that Bunny's web dashboard may display the target column blank for `PZ` (`Type: 7`) DNS records linked to Magic Containers Pull Zones (`OriginType: 5`), because those Pull Zones are omitted from `GET /pullzone`. This is a dashboard display quirk only; verify the actual linkage with `bunny api GET /dnszone/<id> --profile <profile>` (`LinkName`) and live DNS queries (`dig`).
 
 ## Commands
 

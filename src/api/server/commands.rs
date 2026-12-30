@@ -348,9 +348,11 @@ async fn execute(site: Arc<Management>, handle: Arc<SessionHandle>, command: Com
                         Err(_) => return Reply::BusyV1,
                     }
                 }
-                let Some((op, spec)) = other.spec(zone) else {
+                let Some((op, mut spec)) = other.spec(zone) else {
                     return Reply::RefusedV1;
                 };
+                spec.lifetime =
+                    store.wire_route_lifetime(enrollment, Some(&op), &spec, &site.reserved, now);
                 store.request_route(
                     device,
                     enrollment,

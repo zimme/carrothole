@@ -274,6 +274,14 @@ impl<S: ReliableSession + 'static> Runtime<S> {
         let reserved = self.site.reserved.clone();
         let verified = self
             .check(move |store, h, now| {
+                let mut spec = spec;
+                spec.lifetime = store.wire_route_lifetime(
+                    h.enrollment(),
+                    Some(&operation),
+                    &spec,
+                    &reserved,
+                    now,
+                );
                 store
                     .validate_http_replacement(
                         h.device(),
@@ -357,6 +365,14 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                         return None;
                     }
                 }
+                let mut spec = spec;
+                spec.lifetime = store.wire_route_lifetime(
+                    h.enrollment(),
+                    Some(&operation),
+                    &spec,
+                    &site.reserved,
+                    now,
+                );
                 let (auth, reservation) = store
                     .replace_http_route_with_id(
                         h.device(),

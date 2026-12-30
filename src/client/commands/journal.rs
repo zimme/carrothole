@@ -110,7 +110,7 @@ impl LocalRoutes {
                         LocalRoute::new(&row.command, &row.request, &row.binding, management)
                             .ok_or(STATE)?;
                     if row.command.checked_private_ip() != Some(None)
-                        || remaining > 3600
+                        || remaining > crate::policy::MAX_ROUTE_LIFETIME
                         || !route.persistent
                         || routes.contains_key(&id)
                     {
@@ -234,6 +234,50 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&path, b"{").unwrap();
         assert!(open("first").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn journal_accepts_multi_day_persistent_routes_up_to_max_lifetime() {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(crate::identity::hex(&random));
+        std::fs::create_dir(&dir).unwrap();
+        let management = "https://carrothole.example.test";
+        let id = RequestId::from_bytes([7; 16]);
+        let command = Command::TcpV1 {
+            private_ip: None,
+            local: Port::new(3000).unwrap(),
+            public: Port::new(31001),
+            persistent: true,
+            operation: "multi-day".into(),
+        };
+        let current = now().unwrap();
+        let write_entry = |remaining: u64| {
+            let bytes = serde_json::to_vec(&Snapshot {
+                owner: "owner".into(),
+                next_number: Some(2),
+                entries: vec![Entry {
+                    number: Some(1),
+                    request: id.to_string(),
+                    binding: "tcp/31001".into(),
+                    command: command.clone(),
+                    expires: current + remaining,
+                    resume: true,
+                }],
+            })
+            .unwrap();
+            persist(&dir, NAME, &bytes, true).unwrap();
+        };
+        // 7-day persistent route (> 3600s) is retained across connector restart.
+        write_entry(7 * 86_400);
+        let loaded = LocalRoutes::open(&dir, management, "owner".into()).unwrap();
+        assert_eq!(loaded.routes.len(), 1);
+        assert!(loaded.routes[&id].resume);
+
+        // Entries exceeding MAX_ROUTE_LIFETIME are still rejected.
+        write_entry(crate::policy::MAX_ROUTE_LIFETIME + 60);
+        assert!(LocalRoutes::open(&dir, management, "owner".into()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
