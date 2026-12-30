@@ -66,8 +66,11 @@ Pass `--public-repo` for public deployment repositories (no GitHub read token ne
    Release. Bunny's Edge Script verifies the webhook HMAC and isolate-local delivery ID,
    fetches `carrothole.json` at the tag's immutable commit SHA (`payload.after` on tag
    pushes, or the resolved release tag commit SHA), validates every invariant, converges
-   Bunny, and prunes removed custom Pull Zone hostnames (certificates first) and
-   orphaned `carrothole-managed` CNAMEs while protecting worker-owned zones/records. Set
+   Bunny, uses native Bunny Pull Zone (`PZ`, type 7) DNS records (migrating legacy
+   `carrothole-managed` CNAMEs), caps webhook TLS checks so GitHub's 10-second webhook
+   timeout does not trip, and prunes removed custom Pull Zone hostnames (certificates
+   first) and orphaned `carrothole-managed` DNS records while protecting worker-owned
+   zones/records. Set
    optional `gitops.tag_prefix` only if you want a custom prefix such as `prod-`.
 
 To run the same reconciler manually instead of using the webhook:

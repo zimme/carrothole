@@ -20,7 +20,9 @@ import process from "node:process";
 
 const BUNNY_API = "https://api.bunny.net";
 const DNS_TYPE_CNAME = 2;
+const DNS_TYPE_PZ = 7;
 const DNS_TTL = 60;
+const TLS_ISSUANCE_TIMEOUT_MS = 4000;
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
 const MAX_API_RESPONSE_BYTES = 1024 * 1024;
 const MAX_MANIFEST_BYTES = 128 * 1024;
@@ -615,7 +617,6 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
     bunnyApi(fetchImpl, apiKey, "GET", `/pullzone/${appPzId}`, undefined, budget),
   ]);
   const appCdn = systemCdnHostname(appPz);
-  const mgmtCdn = systemCdnHostname(mgmtPz);
   const envVars = buildEnv(manifest, appPzId, dnsZoneId, appCdn);
   const registryId = app?.containerTemplates?.[0]?.imageRegistryId ?? "1156";
   const packageId = app?.containerTemplates?.[0]?.packageId ?? "d2c1b95e-65e7-42a3-adb3-d27d9d1a4f72";
@@ -684,9 +685,9 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
       ? await bunnyApi(fetchImpl, apiKey, "GET", `/dnszone/${dnsZoneId}`, undefined, budget)
       : null;
 
-  for (const [pzId, pz, cdn, hosts] of [
-    [mgmtPzId, mgmtPz, mgmtCdn, [manifest.management_hostname]],
-    [appPzId, appPz, appCdn, manifest.application_hostnames],
+  for (const [pzId, pz, hosts] of [
+    [mgmtPzId, mgmtPz, [manifest.management_hostname]],
+    [appPzId, appPz, manifest.application_hostnames],
   ]) {
     for (const host of hosts) {
       if (!hasHostname(pz, host)) {
@@ -700,21 +701,29 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
         );
         actions.push(`added hostname ${host}`);
       }
-      if (dnsZone && cdn) {
+      if (dnsZone && pzId) {
         const rel = relativeDnsName(manifest.domain, host);
         const existing = (dnsZone.Records ?? []).find(
           (r) => (r.Name ?? "").toLowerCase() === rel.toLowerCase(),
         );
+        const pzIdStr = String(pzId);
+        const pzName = typeof pz?.Name === "string" && pz.Name ? pz.Name : pzIdStr;
         const recBody = {
           Name: rel,
-          Type: DNS_TYPE_CNAME,
-          Value: cdn,
+          Type: DNS_TYPE_PZ,
+          Value: pzName,
+          PullZoneId: pzId,
+          LinkName: pzIdStr,
           Ttl: DNS_TTL,
           Accelerated: false,
           Disabled: false,
           AutoSslIssuance: false,
           Comment: "carrothole-managed",
         };
+        const matchesPz =
+          existing &&
+          existing.Type === DNS_TYPE_PZ &&
+          (existing.PullZoneId === pzId || String(existing.LinkName ?? "") === pzIdStr);
         if (!existing) {
           await bunnyApi(
             fetchImpl,
@@ -725,7 +734,9 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
             budget,
           );
           actions.push(`created dns ${host}`);
-        } else if (existing.Type !== DNS_TYPE_CNAME || existing.Value?.toLowerCase() !== cdn.toLowerCase()) {
+        } else if (matchesPz) {
+          // Already converged to the target Bunny Pull Zone record.
+        } else if (existing.Type === DNS_TYPE_PZ) {
           await bunnyApi(
             fetchImpl,
             apiKey,
@@ -735,6 +746,24 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
             budget,
           );
           actions.push(`updated dns ${host}`);
+        } else {
+          await bunnyApi(
+            fetchImpl,
+            apiKey,
+            "DELETE",
+            `/dnszone/${dnsZoneId}/records/${existing.Id}`,
+            undefined,
+            budget,
+          );
+          await bunnyApi(
+            fetchImpl,
+            apiKey,
+            "PUT",
+            `/dnszone/${dnsZoneId}/records`,
+            recBody,
+            budget,
+          );
+          actions.push(`replaced dns ${host} with PZ record`);
         }
       }
       const entry = (pz?.Hostnames ?? []).find((h) => h.Value?.toLowerCase() === host.toLowerCase());
@@ -747,7 +776,7 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
             {
               headers: { AccessKey: apiKey },
               redirect: "error",
-              signal: AbortSignal.timeout(25000),
+              signal: AbortSignal.timeout(TLS_ISSUANCE_TIMEOUT_MS),
             },
           );
           await res.body?.cancel();
@@ -848,7 +877,12 @@ async function reconcile(fetchImpl, env, manifest, budget = new SubrequestBudget
 
   if (dnsZone) {
     for (const rec of dnsZone.Records ?? []) {
-      if (rec.Type !== DNS_TYPE_CNAME || rec.Comment !== "carrothole-managed") continue;
+      if (
+        (rec.Type !== DNS_TYPE_PZ && rec.Type !== DNS_TYPE_CNAME) ||
+        rec.Comment !== "carrothole-managed"
+      ) {
+        continue;
+      }
       const fqdn = recordFqdn(manifest.domain, rec.Name);
       if (fqdn !== mgmtHostLower && !desiredAppHosts.has(fqdn)) {
         await bunnyApi(

@@ -68,7 +68,8 @@ routes need a new controller reconciliation and host authorization.
   so tag-based Day-1+ rollbacks stay supported.
 - **Safe hostname and DNS pruning:** Reconciliation prunes unreferenced custom
   hostnames on the application Pull Zone (deleting certificates before hostnames) and
-  orphaned `carrothole-managed` CNAME records, while protecting `IsSystemHostname`,
+  orphaned `carrothole-managed` DNS records (`PZ` type 7 and legacy CNAME type 2), while
+  protecting `IsSystemHostname`,
   `IsManagedHostname`, `management_hostname`, `worker_dns_zone_domain` subtrees,
   `carrothole:v1:` worker records, user-created DNS records, and `integrated` mode when
   `dnsZone` is unavailable.

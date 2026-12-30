@@ -200,9 +200,14 @@ async fn main() -> ExitCode {
                     carrothole::identity::descriptor::Transport::Wss => "WSS",
                     carrothole::identity::descriptor::Transport::Quic => "QUIC",
                 };
-                println!(
-                    "Connector connected ({mode}). Keep this terminal open while using tunnels.\nIn another terminal, expose a local service (for example: carrothole http 3000) or run: carrothole list"
-                );
+                use std::io::IsTerminal;
+                if std::io::stdout().is_terminal() {
+                    println!(
+                        "Connector connected ({mode}). Keep this terminal open while using tunnels.\nIn another terminal, expose a local service (for example: carrothole http 3000) or run: carrothole list"
+                    );
+                } else {
+                    println!("Connector connected ({mode}). Ready for routes.");
+                }
             };
             let result = match args.as_slice() {
                 ["connector", "--trust-cert", path] => {

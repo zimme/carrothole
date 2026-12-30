@@ -46,5 +46,5 @@ For declarative Bunny deployments, `carrothole.json` manifests (including option
 `websocket_hosts` declared as a subset of `application_hostnames`) are reconciled by
 the pull-based Bunny Edge Script (`deployer.js`) or `carrothole --update-gitops`.
 Reconciliation prunes removed custom Pull Zone hostnames (removing certificates first)
-and orphaned `carrothole-managed` DNS CNAME records while preserving worker-owned zones
-and records.
+and orphaned `carrothole-managed` DNS records (Bunny Pull Zone `PZ` type 7 and legacy
+CNAME type 2) while preserving worker-owned zones and records.

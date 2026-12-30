@@ -26,14 +26,15 @@ carrothole --initial-setup \
    `~/.config/carrothole/offline-owner` and writes only the 64-hex public commitment into
    `carrothole.json`.
 2. Writes the minimal repo files (`carrothole.json`, `README.md`, `AGENTS.md`,
-   `.gitignore`, `.github/workflows/check.yml`, and
-   `.github/workflows/check-updates.yml`).
+   `.agents/skills/carrothole-setup/SKILL.md`, `.gitignore`,
+   `.github/workflows/check.yml`, and `.github/workflows/check-updates.yml`).
 3. Converges Bunny in one idempotent pass: DNS zone (when `manage_dns` is `true`),
    Magic Containers app (1 region, 1 replica, `/data` volume, pinned version and
    `image_digest`, `/healthz` probes), both hardened Pull Zones (no caching, no retries,
    legacy TLS 1.0/1.1 disabled, WebSockets on management and conditionally on application
-   when `websocket_hosts` is non-empty), exact hostnames, DNS records, free TLS, and
-   pruning of removed custom hostnames and orphaned `carrothole-managed` CNAMEs.
+   when `websocket_hosts` is non-empty), exact hostnames, Bunny Pull Zone (`PZ`, type 7)
+   DNS records (migrating legacy `carrothole-managed` CNAMEs), free TLS, and pruning of
+   removed custom hostnames and orphaned `carrothole-managed` DNS records.
 4. Mints a resource-pinned scoped Bunny API key (`POST /apikey/scoped`) and random
    webhook secret strictly in memory, deploys the Bunny Edge Script reconciler
    (`src/deploy/deployer.js`), uploads write-only encrypted secrets, optionally captures

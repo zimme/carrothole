@@ -39,7 +39,8 @@ bucket, or Bunny API keys in GitHub are required. With an AI agent, follow
 
 - **External DNS vs Bunny DNS:** set `"manage_dns": false` in `carrothole.json` to
   manage CNAME/ALIAS records outside Bunny (no Bunny nameservers required). Leave
-  `"manage_dns": true` for Bunny-managed DNS records or automatic hostname provisioning.
+  `"manage_dns": true` for Bunny-managed Pull Zone (`PZ`, type 7) DNS records (which also
+  support apex domains natively) or automatic hostname provisioning.
 - **Automatic HTTP subdomains:** keep account credentials off the host. For
   [automatic HTTP names](provisioning.md), use a scoped runtime key (or the
   [isolated worker](provision-worker.md)). Static deployments need no host token.

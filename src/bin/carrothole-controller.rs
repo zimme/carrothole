@@ -7,7 +7,7 @@ use carrothole::{
     policy::OperationId,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
     num::NonZeroU16,
     process::ExitCode,
@@ -18,6 +18,7 @@ struct DaemonExecutor {
     config: ConnectorConfig,
     zone: String,
     runtime: tokio::runtime::Runtime,
+    last_errors: BTreeMap<controllers::RouteKey, &'static str>,
 }
 
 impl DaemonExecutor {
@@ -30,7 +31,16 @@ impl DaemonExecutor {
             config,
             zone,
             runtime,
+            last_errors: BTreeMap::new(),
         })
+    }
+
+    fn record_error(&mut self, key: &controllers::RouteKey, reason: &'static str) {
+        self.last_errors.insert(key.clone(), reason);
+    }
+
+    fn clear_error(&mut self, key: &controllers::RouteKey) {
+        self.last_errors.remove(key);
     }
 
     fn route(&self, command: &ControllerCommand) -> Result<PersistentRoute, ()> {
@@ -81,19 +91,17 @@ impl DaemonExecutor {
         }
     }
 
-    fn ensure(&mut self, command: &ControllerCommand) -> Result<ApplyState, ()> {
-        let route = self.route(command)?;
-        let operation = OperationId::parse(&command.operation_id).ok_or(())?;
-        let (request, status) = self
-            .runtime
-            .block_on(commands::prepare_persistent(&self.config, operation, route))
-            .map_err(|_| ())?;
+    fn ensure(&mut self, command: &ControllerCommand) -> Result<ApplyState, &'static str> {
+        let route = self.route(command).map_err(|_| "invalid route")?;
+        let operation = OperationId::parse(&command.operation_id).ok_or("invalid operation id")?;
+        let (request, status) =
+            self.runtime
+                .block_on(commands::prepare_persistent(&self.config, operation, route))?;
         match status {
             PersistentStatus::Awaiting => Ok(ApplyState::Pending),
             PersistentStatus::Approved => match self
                 .runtime
-                .block_on(commands::start_persistent(&self.config, request))
-                .map_err(|_| ())?
+                .block_on(commands::start_persistent(&self.config, request))?
             {
                 PersistentStatus::Active => Ok(ApplyState::Active),
                 PersistentStatus::Awaiting | PersistentStatus::Approved => Ok(ApplyState::Pending),
@@ -107,13 +115,12 @@ impl DaemonExecutor {
         }
     }
 
-    fn release(&mut self, command: &ControllerCommand) -> Result<(), ()> {
-        let route = self.route(command)?;
-        let operation = OperationId::parse(&command.operation_id).ok_or(())?;
-        let (request, status) = self
-            .runtime
-            .block_on(commands::prepare_persistent(&self.config, operation, route))
-            .map_err(|_| ())?;
+    fn release(&mut self, command: &ControllerCommand) -> Result<(), &'static str> {
+        let route = self.route(command).map_err(|_| "invalid route")?;
+        let operation = OperationId::parse(&command.operation_id).ok_or("invalid operation id")?;
+        let (request, status) =
+            self.runtime
+                .block_on(commands::prepare_persistent(&self.config, operation, route))?;
         if matches!(
             status,
             PersistentStatus::Released
@@ -125,15 +132,14 @@ impl DaemonExecutor {
         }
         match self
             .runtime
-            .block_on(commands::stop_persistent(&self.config, request))
-            .map_err(|_| ())?
+            .block_on(commands::stop_persistent(&self.config, request))?
         {
             PersistentStatus::Released
             | PersistentStatus::Denied
             | PersistentStatus::Expired
             | PersistentStatus::Revoked => Ok(()),
             PersistentStatus::Awaiting | PersistentStatus::Approved | PersistentStatus::Active => {
-                Err(())
+                Err("route release incomplete")
             }
         }
     }
@@ -141,37 +147,28 @@ impl DaemonExecutor {
         &mut self,
         old: &ControllerCommand,
         new: &ControllerCommand,
-    ) -> Result<ApplyState, ()> {
-        let old_route = self.route(old)?;
-        let new_route = self.route(new)?;
-        let old_op = OperationId::parse(&old.operation_id).ok_or(())?;
-        let new_op = OperationId::parse(&new.operation_id).ok_or(())?;
-        let (old_request, old_status) = self
-            .runtime
-            .block_on(commands::prepare_persistent(
-                &self.config,
-                old_op,
-                old_route,
-            ))
-            .map_err(|_| ())?;
+    ) -> Result<ApplyState, &'static str> {
+        let old_route = self.route(old).map_err(|_| "invalid route")?;
+        let new_route = self.route(new).map_err(|_| "invalid route")?;
+        let old_op = OperationId::parse(&old.operation_id).ok_or("invalid operation id")?;
+        let new_op = OperationId::parse(&new.operation_id).ok_or("invalid operation id")?;
+        let (old_request, old_status) = self.runtime.block_on(commands::prepare_persistent(
+            &self.config,
+            old_op,
+            old_route,
+        ))?;
         match old_status {
             PersistentStatus::Released => {
                 // Crash-recovery path: host already committed the swap before the
                 // controller journal updated; verify the replacement operation exists.
-                let (new_request, new_status) = self
-                    .runtime
-                    .block_on(commands::prepare_persistent(
-                        &self.config,
-                        new_op,
-                        new_route,
-                    ))
-                    .map_err(|_| ())?;
+                let (new_request, new_status) = self.runtime.block_on(
+                    commands::prepare_persistent(&self.config, new_op, new_route),
+                )?;
                 match new_status {
                     PersistentStatus::Active => Ok(ApplyState::Active),
                     PersistentStatus::Approved => match self
                         .runtime
-                        .block_on(commands::start_persistent(&self.config, new_request))
-                        .map_err(|_| ())?
+                        .block_on(commands::start_persistent(&self.config, new_request))?
                     {
                         PersistentStatus::Active => Ok(ApplyState::Active),
                         PersistentStatus::Awaiting | PersistentStatus::Approved => {
@@ -185,8 +182,7 @@ impl DaemonExecutor {
             PersistentStatus::Approved => {
                 let started = self
                     .runtime
-                    .block_on(commands::start_persistent(&self.config, old_request))
-                    .map_err(|_| ())?;
+                    .block_on(commands::start_persistent(&self.config, old_request))?;
                 if started != PersistentStatus::Active {
                     return Ok(ApplyState::Denied);
                 }
@@ -205,7 +201,7 @@ impl DaemonExecutor {
         predecessor: carrothole::policy::RequestId,
         operation: OperationId,
         route: PersistentRoute,
-    ) -> Result<ApplyState, ()> {
+    ) -> Result<ApplyState, &'static str> {
         match self.runtime.block_on(commands::replace_persistent_http(
             &self.config,
             predecessor,
@@ -217,7 +213,7 @@ impl DaemonExecutor {
                 Ok(ApplyState::Pending)
             }
             Ok((_, _)) | Err("route request refused") => Ok(ApplyState::Denied),
-            Err(_) => Err(()),
+            Err(err) => Err(err),
         }
     }
 }
@@ -225,18 +221,82 @@ impl DaemonExecutor {
 impl Executor for DaemonExecutor {
     type Failure = ();
     fn apply(&mut self, command: &ControllerCommand) -> Result<ApplyState, Self::Failure> {
-        self.ensure(command)
+        match self.ensure(command) {
+            Ok(state) => {
+                self.clear_error(&command.key);
+                Ok(state)
+            }
+            Err(reason) => {
+                self.record_error(&command.key, reason);
+                Err(())
+            }
+        }
     }
     fn remove(&mut self, command: &ControllerCommand) -> Result<(), Self::Failure> {
-        self.release(command)
+        match self.release(command) {
+            Ok(()) => {
+                self.clear_error(&command.key);
+                Ok(())
+            }
+            Err(reason) => {
+                self.record_error(&command.key, reason);
+                Err(())
+            }
+        }
     }
     fn replace(
         &mut self,
         old: &ControllerCommand,
         new: &ControllerCommand,
     ) -> Option<Result<ApplyState, Self::Failure>> {
-        Some(self.replace_http(old, new))
+        match self.replace_http(old, new) {
+            Ok(state) => {
+                self.clear_error(&new.key);
+                Some(Ok(state))
+            }
+            Err(reason) => {
+                self.record_error(&new.key, reason);
+                Some(Err(()))
+            }
+        }
     }
+}
+
+fn format_diagnostics(
+    outcomes: &[controllers::Outcome],
+    errors: &BTreeMap<controllers::RouteKey, &'static str>,
+) -> Option<String> {
+    let degraded = outcomes
+        .iter()
+        .filter(|o| matches!(o.condition, controllers::Condition::Degraded))
+        .count();
+    let pending = outcomes
+        .iter()
+        .filter(|o| o.condition == controllers::Condition::PendingApproval)
+        .count();
+    let denied = outcomes
+        .iter()
+        .filter(|o| o.condition == controllers::Condition::Denied)
+        .count();
+    if degraded + pending + denied == 0 {
+        return None;
+    }
+    let mut details = Vec::new();
+    for outcome in outcomes {
+        if matches!(
+            outcome.condition,
+            controllers::Condition::Degraded
+                | controllers::Condition::PendingApproval
+                | controllers::Condition::Denied
+        ) {
+            let reason = errors.get(&outcome.key).copied().unwrap_or(outcome.message);
+            details.push(format!("{}: {reason}", outcome.key.route_name));
+        }
+    }
+    Some(format!(
+        "carrothole-controller: degraded={degraded} pending={pending} denied={denied} ({})",
+        details.join("; ")
+    ))
 }
 
 enum Mode {
@@ -528,6 +588,7 @@ fn run(
     } else {
         None
     };
+    let mut last_diagnostic: Option<String> = None;
     loop {
         let (snapshot, inventory) = if let Mode::Kubernetes {
             gateway_class,
@@ -604,22 +665,12 @@ fn run(
                 }
             }
         }
-        let degraded = outcomes
-            .iter()
-            .filter(|o| matches!(o.condition, controllers::Condition::Degraded))
-            .count();
-        let pending = outcomes
-            .iter()
-            .filter(|o| o.condition == controllers::Condition::PendingApproval)
-            .count();
-        let denied = outcomes
-            .iter()
-            .filter(|o| o.condition == controllers::Condition::Denied)
-            .count();
-        if degraded + pending + denied > 0 {
-            eprintln!(
-                "carrothole-controller: degraded={degraded} pending={pending} denied={denied}"
-            );
+        let next_diagnostic = format_diagnostics(&outcomes, &executor.last_errors);
+        if next_diagnostic != last_diagnostic {
+            if let Some(line) = &next_diagnostic {
+                eprintln!("{line}");
+            }
+            last_diagnostic = next_diagnostic;
         }
         std::thread::sleep(Duration::from_secs(3));
     }
@@ -824,5 +875,34 @@ mod tests {
         ));
         args.extend(["--snapshot".into(), "/another".into()]);
         assert!(parse_args(&args).is_err());
+    }
+
+    #[test]
+    fn diagnostics_include_route_names_and_specific_reasons() {
+        let key = controllers::RouteKey {
+            adapter: Adapter::Compose,
+            scope_id: "services".into(),
+            resource_uid: "services/ha".into(),
+            route_name: "ha".into(),
+        };
+        let ok_outcome = controllers::Outcome {
+            key: key.clone(),
+            condition: controllers::Condition::Programmed,
+            message: "route request accepted",
+        };
+        assert_eq!(format_diagnostics(&[ok_outcome], &BTreeMap::new()), None);
+
+        let degraded = controllers::Outcome {
+            key: key.clone(),
+            condition: controllers::Condition::Degraded,
+            message: "route request unavailable",
+        };
+        let mut errors = BTreeMap::new();
+        errors.insert(key, "persistent-not-granted");
+        let line = format_diagnostics(&[degraded], &errors).unwrap();
+        assert_eq!(
+            line,
+            "carrothole-controller: degraded=1 pending=0 denied=0 (ha: persistent-not-granted)"
+        );
     }
 }

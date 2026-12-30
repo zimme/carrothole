@@ -49,15 +49,9 @@ carrothole --initial-setup --update-gitops --bunny-profile <profile>
 ```
 ";
 
-const AGENTS_TEMPLATE: &str = "# Carrothole deployment repository rules
-
-- Edit only `carrothole.json` for host version, digest, channel, or hostname (`application_hostnames`, `websocket_hosts`) changes.
-- Run `carrothole --validate carrothole.json` before opening a PR.
-- Never request, print, commit, or pipe Bunny API keys, GitHub PATs, webhook secrets, or offline owner private keys.
-- Never edit or disable `.github/workflows/check.yml`.
-- For initial setup or secret handoff, use `carrothole --initial-setup` (all secret handling stays inside the compiled `carrothole` binary).
-- To upgrade the Bunny Edge Script deployer without touching secrets or the host, upgrade the `carrothole` CLI and run `carrothole --initial-setup --update-gitops --bunny-profile <profile>`.
-";
+const AGENTS_TEMPLATE: &str = include_str!("../../templates/bunny-deployment/AGENTS.md");
+const SETUP_SKILL_TEMPLATE: &str =
+    include_str!("../../templates/bunny-deployment/.agents/skills/carrothole-setup/SKILL.md");
 
 const CHECK_YML: &str = "name: Check deployment
 
@@ -184,6 +178,12 @@ pub fn scaffold_repo(
     write_if_missing(config_path, &json, force, &mut written)?;
     write_if_missing(&dir.join("README.md"), README_TEMPLATE, false, &mut written)?;
     write_if_missing(&dir.join("AGENTS.md"), AGENTS_TEMPLATE, false, &mut written)?;
+    write_if_missing(
+        &dir.join(".agents/skills/carrothole-setup/SKILL.md"),
+        SETUP_SKILL_TEMPLATE,
+        false,
+        &mut written,
+    )?;
     write_if_missing(&dir.join(".gitignore"), GITIGNORE, false, &mut written)?;
     write_if_missing(
         &dir.join(".github/workflows/check.yml"),
@@ -220,6 +220,15 @@ mod tests {
             .expect("read template carrothole.json.example");
         HostManifest::parse_and_validate(&example_text)
             .expect("template carrothole.json.example must be valid");
+
+        let agents =
+            fs::read_to_string(template_dir.join("AGENTS.md")).expect("read template AGENTS.md");
+        assert_eq!(agents, AGENTS_TEMPLATE);
+
+        let setup_skill =
+            fs::read_to_string(template_dir.join(".agents/skills/carrothole-setup/SKILL.md"))
+                .expect("read template carrothole-setup SKILL.md");
+        assert_eq!(setup_skill, SETUP_SKILL_TEMPLATE);
 
         let gitignore =
             fs::read_to_string(template_dir.join(".gitignore")).expect("read template .gitignore");

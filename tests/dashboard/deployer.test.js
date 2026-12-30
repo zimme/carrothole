@@ -640,7 +640,103 @@ test('reconcile prunes removed application_hostnames and orphaned managed CNAMEs
   assert.ok(!calls.some((c) => c.method === 'DELETE' && c.body?.Hostname === 'app.b-cdn.net'));
 
   const dnsDeletes = calls.filter((c) => c.method === 'DELETE' && c.url.includes('/dnszone/20/records/'));
-  assert.deepEqual(dnsDeletes.map((c) => c.url), ['https://api.bunny.net/dnszone/20/records/3']);
+  assert.deepEqual(
+    dnsDeletes.map((c) => c.url).sort(),
+    [
+      'https://api.bunny.net/dnszone/20/records/1',
+      'https://api.bunny.net/dnszone/20/records/2',
+      'https://api.bunny.net/dnszone/20/records/3',
+    ],
+  );
+  const dnsCreates = calls.filter((c) => c.method === 'PUT' && c.url === 'https://api.bunny.net/dnszone/20/records');
+  assert.equal(dnsCreates.length, 2);
+  assert.equal(dnsCreates[0].body.Type, 7);
+  assert.equal(dnsCreates[0].body.PullZoneId, 10);
+  assert.equal(dnsCreates[0].body.LinkName, '10');
+  assert.equal(dnsCreates[1].body.Type, 7);
+  assert.equal(dnsCreates[1].body.PullZoneId, 11);
+  assert.equal(dnsCreates[1].body.LinkName, '11');
+});
+
+test('reconcile creates apex PZ records and is idempotent via LinkName', async () => {
+  const calls = [];
+  const manifest = validManifest({ application_hostnames: ['example.com', 'api.example.com'] });
+  const fakeFetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (url.startsWith('https://api.github.com/repos/zimme/example-deploy/contents/carrothole.json?ref=')) {
+      return new Response(JSON.stringify(manifest), { status: 200 });
+    }
+    if (url === 'https://api.bunny.net/mc/apps/app-1' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ containerTemplates: [{ imageRegistryId: '1156' }] }), { status: 200 });
+    }
+    if (url === 'https://api.bunny.net/pullzone/10' && (!init.method || init.method === 'GET')) {
+      return new Response(
+        JSON.stringify({
+          Id: 10,
+          Name: 'mgmt-pz',
+          Hostnames: [
+            { Value: 'mgmt.b-cdn.net', IsSystemHostname: true },
+            { Value: 'carrothole.example.com', HasCertificate: true, ForceSSL: true },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === 'https://api.bunny.net/pullzone/11' && (!init.method || init.method === 'GET')) {
+      return new Response(
+        JSON.stringify({
+          Id: 11,
+          Name: 'app-pz',
+          Hostnames: [
+            { Value: 'app.b-cdn.net', IsSystemHostname: true },
+            { Value: 'example.com', HasCertificate: true, ForceSSL: true },
+            { Value: 'api.example.com', HasCertificate: true, ForceSSL: true },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === 'https://api.bunny.net/dnszone/20') {
+      return new Response(
+        JSON.stringify({
+          Id: 20,
+          Records: [
+            { Id: 1, Name: 'carrothole', Type: 7, Value: 'mgmt-pz', LinkName: '10', PullZoneId: null, Comment: 'carrothole-managed' },
+            { Id: 2, Name: '', Type: 7, Value: 'app-pz', LinkName: '11', PullZoneId: null, Comment: 'carrothole-managed' },
+            { Id: 3, Name: 'old-pz', Type: 7, Value: 'app-pz', LinkName: '11', PullZoneId: null, Comment: 'carrothole-managed' },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 200 });
+  };
+
+  const body = JSON.stringify({
+    ref: 'refs/tags/2026.12.30',
+    after: COMMIT_SHA,
+    repository: { full_name: 'zimme/example-deploy' },
+  });
+  const res = await handleRequest(
+    new Request('https://deployer.b-cdn.net/webhook', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'push',
+        'x-github-delivery': nextDeliveryId(),
+        'x-hub-signature-256': sign(body),
+      },
+      body,
+    }),
+    baseEnv(),
+    fakeFetch,
+  );
+  assert.equal(res.status, 200);
+  const created = calls.filter((c) => c.method === 'PUT' && c.url === 'https://api.bunny.net/dnszone/20/records');
+  assert.deepEqual(created.map((c) => ({ Name: c.body.Name, Type: c.body.Type, PullZoneId: c.body.PullZoneId, LinkName: c.body.LinkName, Value: c.body.Value })), [
+    { Name: 'api', Type: 7, PullZoneId: 11, LinkName: '11', Value: 'app-pz' },
+  ]);
+  const deleted = calls.filter((c) => c.method === 'DELETE' && c.url.includes('/dnszone/20/records/'));
+  assert.deepEqual(deleted.map((c) => c.url), ['https://api.bunny.net/dnszone/20/records/3']);
 });
 
 test('reconcile skips Pull Zone pruning in integrated mode without DNS zone and protects worker zone', async () => {
@@ -880,7 +976,7 @@ test('SeenDeliveries is isolate-local and tag-based rollback reconciles idempote
   ]);
 });
 
-test('outbound fetch calls set redirect: error and loadFreeCertificate keeps 25s timeout', async () => {
+test('outbound fetch calls set redirect: error and loadFreeCertificate uses 4s timeout', async () => {
   const manifest = validManifest();
   const calls = [];
   const timeoutArgs = [];
@@ -945,7 +1041,7 @@ test('outbound fetch calls set redirect: error and loadFreeCertificate keeps 25s
       assert.equal(call.redirect, 'error', `expected redirect: error for ${call.url}`);
       assert.ok(call.signal instanceof AbortSignal, `expected AbortSignal for ${call.url}`);
     }
-    assert.ok(timeoutArgs.includes(25000), 'expected 25000ms AbortSignal.timeout for loadFreeCertificate');
+    assert.ok(timeoutArgs.includes(4000), 'expected 4000ms AbortSignal.timeout for loadFreeCertificate');
   } finally {
     AbortSignal.timeout = origTimeout;
   }

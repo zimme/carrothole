@@ -17,6 +17,7 @@ use super::{
 };
 
 const DNS_TYPE_CNAME: u64 = 2;
+const DNS_TYPE_PZ: u64 = 7;
 const DNS_TTL: u64 = 60;
 const PULLZONE_POLL_ATTEMPTS: usize = 20;
 const PULLZONE_POLL_DELAY: Duration = Duration::from_secs(2);
@@ -685,7 +686,7 @@ fn orphaned_managed_dns_records(
     for r in &zone.records {
         let rec_type = r.get("Type").and_then(Value::as_u64);
         let comment = r.get("Comment").and_then(Value::as_str);
-        if rec_type == Some(DNS_TYPE_CNAME)
+        if matches!(rec_type, Some(DNS_TYPE_PZ | DNS_TYPE_CNAME))
             && comment == Some("carrothole-managed")
             && let Some(id) = r.get("Id").and_then(Value::as_u64)
         {
@@ -699,22 +700,37 @@ fn orphaned_managed_dns_records(
     orphaned
 }
 
-fn find_dns_record(zone: &ExistingDnsZone, relative: &str) -> Option<(u64, u64, String)> {
+fn find_dns_record(
+    zone: &ExistingDnsZone,
+    relative: &str,
+) -> Option<(u64, u64, String, Option<u64>)> {
     for r in &zone.records {
         let name = r.get("Name").and_then(Value::as_str).unwrap_or_default();
         if name.eq_ignore_ascii_case(relative)
             && let Some(id) = r.get("Id").and_then(Value::as_u64)
         {
             let kind = r.get("Type").and_then(Value::as_u64).unwrap_or(0);
-            let value = r
-                .get("Value")
+            let link_name = r
+                .get("LinkName")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            return Some((id, kind, value));
+            let pz_id = parse_u64_field(r.get("PullZoneId"))
+                .or_else(|| link_name.parse::<u64>().ok().filter(|n| *n > 0));
+            return Some((id, kind, link_name, pz_id));
         }
     }
     None
+}
+
+fn pz_record_matches(
+    kind: u64,
+    link_name: &str,
+    existing_pz: Option<u64>,
+    target_pz_id: u64,
+) -> bool {
+    kind == DNS_TYPE_PZ
+        && (existing_pz == Some(target_pz_id) || link_name == target_pz_id.to_string())
 }
 
 fn compute_plan_hash(manifest: &HostManifest, actions: &[PlanAction]) -> Result<String, String> {
@@ -772,7 +788,6 @@ pub fn plan(manifest: &HostManifest, transport: &mut dyn BunnyTransport) -> Resu
         None => None,
     };
     let app_cdn = app_pz_data.as_ref().and_then(system_cdn_hostname);
-    let mgmt_cdn = mgmt_pz_data.as_ref().and_then(system_cdn_hostname);
 
     let desired_app = desired_mc_payload(
         manifest,
@@ -887,31 +902,39 @@ pub fn plan(manifest: &HostManifest, transport: &mut dyn BunnyTransport) -> Resu
     }
 
     if manifest.manage_dns {
-        for (host, target_cdn) in std::iter::once((mgmt_host.as_str(), mgmt_cdn.as_deref())).chain(
+        for (host, target_pz_id) in std::iter::once((mgmt_host.as_str(), mgmt_pz_id)).chain(
             manifest
                 .application_hostnames
                 .iter()
-                .map(|h| (h.as_str(), app_cdn.as_deref())),
+                .map(|h| (h.as_str(), app_pz_id)),
         ) {
             let rel = relative_dns_name(&manifest.domain, host);
-            match (&dns_zone, target_cdn) {
-                (Some(zone), Some(target)) => match find_dns_record(zone, &rel) {
-                    Some((_, DNS_TYPE_CNAME, val)) if val.eq_ignore_ascii_case(target) => {}
-                    Some((id, _, _)) => actions.push(PlanAction {
+            match (&dns_zone, target_pz_id) {
+                (Some(zone), Some(pz_id)) => match find_dns_record(zone, &rel) {
+                    Some((_, kind, link_name, existing_pz))
+                        if pz_record_matches(kind, &link_name, existing_pz, pz_id) => {}
+                    Some((id, DNS_TYPE_PZ, _, _)) => actions.push(PlanAction {
                         resource: format!("dns_record:{host}"),
                         action: "update".to_owned(),
-                        detail: format!("point record {id} to {target}"),
+                        detail: format!("point PZ record {id} to Pull Zone {pz_id}"),
+                    }),
+                    Some((id, kind, _, _)) => actions.push(PlanAction {
+                        resource: format!("dns_record:{host}"),
+                        action: "replace".to_owned(),
+                        detail: format!(
+                            "replace record {id} (type {kind}) with PZ record for Pull Zone {pz_id}"
+                        ),
                     }),
                     None => actions.push(PlanAction {
                         resource: format!("dns_record:{host}"),
                         action: "create".to_owned(),
-                        detail: format!("create CNAME {host} -> {target}"),
+                        detail: format!("create PZ record {host} -> Pull Zone {pz_id}"),
                     }),
                 },
                 _ => actions.push(PlanAction {
                     resource: format!("dns_record:{host}"),
                     action: "ensure".to_owned(),
-                    detail: format!("point {host} to generated Pull Zone CDN hostname"),
+                    detail: format!("point {host} to generated Pull Zone"),
                 }),
             }
         }
@@ -920,7 +943,7 @@ pub fn plan(manifest: &HostManifest, transport: &mut dyn BunnyTransport) -> Resu
                 actions.push(PlanAction {
                     resource: format!("dns_record:{fqdn}"),
                     action: "remove".to_owned(),
-                    detail: format!("delete orphaned carrothole-managed CNAME record {rec_id}"),
+                    detail: format!("delete orphaned carrothole-managed DNS record {rec_id}"),
                 });
             }
         }
@@ -948,13 +971,22 @@ fn ensure_dns_record(
     transport: &mut dyn BunnyTransport,
     zone: &ExistingDnsZone,
     hostname: &str,
-    target: &str,
+    pz_id: u64,
+    pz_name: &str,
 ) -> Result<bool, String> {
     let rel = relative_dns_name(&zone.domain, hostname);
+    let pz_id_str = pz_id.to_string();
+    let value = if pz_name.is_empty() {
+        pz_id_str.as_str()
+    } else {
+        pz_name
+    };
     let body = json!({
         "Name": rel,
-        "Type": DNS_TYPE_CNAME,
-        "Value": target,
+        "Type": DNS_TYPE_PZ,
+        "Value": value,
+        "PullZoneId": pz_id,
+        "LinkName": pz_id_str,
         "Ttl": DNS_TTL,
         "Accelerated": false,
         "Disabled": false,
@@ -962,13 +994,26 @@ fn ensure_dns_record(
         "Comment": "carrothole-managed"
     });
     match find_dns_record(zone, &rel) {
-        Some((_, DNS_TYPE_CNAME, val)) if val.eq_ignore_ascii_case(target) => Ok(false),
-        Some((id, _, _)) => {
+        Some((_, kind, link_name, existing_pz))
+            if pz_record_matches(kind, &link_name, existing_pz, pz_id) =>
+        {
+            Ok(false)
+        }
+        Some((id, DNS_TYPE_PZ, _, _)) => {
             transport.request(
                 "POST",
                 &format!("/dnszone/{}/records/{id}", zone.id),
                 Some(&body),
             )?;
+            Ok(true)
+        }
+        Some((id, _, _, _)) => {
+            transport.request(
+                "DELETE",
+                &format!("/dnszone/{}/records/{id}", zone.id),
+                None,
+            )?;
+            transport.request("PUT", &format!("/dnszone/{}/records", zone.id), Some(&body))?;
             Ok(true)
         }
         None => {
@@ -1184,8 +1229,9 @@ fn apply_with_tls_delays(
                     Some(&json!({ "Hostname": host })),
                 )?;
             }
+            let pz_name = pz.get("Name").and_then(Value::as_str).unwrap_or_default();
             let dns_changed = match &dns_zone {
-                Some(zone) => ensure_dns_record(transport, zone, host, &cdn)?,
+                Some(zone) => ensure_dns_record(transport, zone, host, pz_id, pz_name)?,
                 None => false,
             };
             let delays = if hostname_added || dns_changed {
@@ -1407,10 +1453,40 @@ mod tests {
                         .unwrap_or(0)
                         + 1;
                     rec["Id"] = json!(next_id);
+                    // Mirror Bunny GET /dnszone/{id} shape for Type 7 PZ records:
+                    // PullZoneId is null and LinkName holds the string Pull Zone ID.
+                    if rec.get("Type").and_then(Value::as_u64) == Some(DNS_TYPE_PZ) {
+                        if let Some(pz_id) = rec.get("PullZoneId").and_then(Value::as_u64) {
+                            rec["LinkName"] = json!(pz_id.to_string());
+                        }
+                        rec["PullZoneId"] = Value::Null;
+                    }
                     self.zones[0]["Records"]
                         .as_array_mut()
                         .unwrap()
                         .push(rec.clone());
+                    Ok(rec)
+                }
+                ("POST", p) if p.starts_with("/dnszone/100/records/") => {
+                    let rec_id: u64 = p
+                        .strip_prefix("/dnszone/100/records/")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let mut rec = body.unwrap().clone();
+                    rec["Id"] = json!(rec_id);
+                    if rec.get("Type").and_then(Value::as_u64) == Some(DNS_TYPE_PZ) {
+                        if let Some(pz_id) = rec.get("PullZoneId").and_then(Value::as_u64) {
+                            rec["LinkName"] = json!(pz_id.to_string());
+                        }
+                        rec["PullZoneId"] = Value::Null;
+                    }
+                    let records = self.zones[0]["Records"].as_array_mut().unwrap();
+                    let pos = records
+                        .iter()
+                        .position(|r| r.get("Id").and_then(Value::as_u64) == Some(rec_id))
+                        .expect("updated DNS record must exist");
+                    records[pos] = rec.clone();
                     Ok(rec)
                 }
                 ("DELETE", p) if p.starts_with("/dnszone/100/records/") => {
@@ -1842,6 +1918,106 @@ mod tests {
         assert!(dns_names.contains(&"manual"));
         assert!(!dns_names.contains(&"old"));
 
+        assert!(plan(&manifest, &mut mock).unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_cname_to_pz_record_and_supports_apex_and_idempotency() {
+        let mut manifest = test_manifest();
+        manifest.application_hostnames =
+            vec!["example.com".to_owned(), "api.example.com".to_owned()];
+        let mut mock = MockBunny::new();
+        // Pre-populate legacy CNAME for management hostname and an orphaned legacy CNAME.
+        mock.zones.push(json!({
+            "Id": 100,
+            "Domain": "example.com",
+            "Nameserver1": "kiki.bunny.net",
+            "Nameserver2": "coco.bunny.net",
+            "Records": [
+                {
+                    "Id": 50,
+                    "Name": "carrothole",
+                    "Type": DNS_TYPE_CNAME,
+                    "Value": "mgmt-202.b-cdn.net",
+                    "Comment": "carrothole-managed"
+                },
+                {
+                    "Id": 51,
+                    "Name": "legacy-old",
+                    "Type": DNS_TYPE_CNAME,
+                    "Value": "app-201.b-cdn.net",
+                    "Comment": "carrothole-managed"
+                }
+            ]
+        }));
+
+        // Initial apply creates app/pullzones and replaces legacy CNAME with PZ record.
+        let outcome = apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            None,
+            &[Duration::ZERO, Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
+        assert!(outcome.pending_tls.is_empty());
+
+        let del_legacy = mock
+            .calls
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p == "/dnszone/100/records/50")
+            .expect("legacy CNAME must be deleted before recreating as PZ");
+        let put_records = mock
+            .calls
+            .iter()
+            .position(|(m, p)| m == "PUT" && p == "/dnszone/100/records")
+            .expect("PZ record must be created with PUT");
+        assert!(del_legacy < put_records);
+        assert!(
+            mock.calls
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p == "/dnszone/100/records/51"),
+            "orphaned legacy CNAME must be pruned"
+        );
+
+        let records = mock.zones[0]["Records"].as_array().unwrap();
+        assert_eq!(records.len(), 3);
+        for (rel, expected_pz) in [("carrothole", "202"), ("", "201"), ("api", "201")] {
+            let rec = records
+                .iter()
+                .find(|r| r.get("Name").and_then(Value::as_str) == Some(rel))
+                .unwrap_or_else(|| panic!("missing record for {rel:?}"));
+            assert_eq!(rec["Type"], json!(DNS_TYPE_PZ));
+            assert_eq!(rec["LinkName"], json!(expected_pz));
+            assert_eq!(rec["PullZoneId"], Value::Null);
+            assert_eq!(rec["Comment"], json!("carrothole-managed"));
+        }
+
+        // Second plan must be completely converged (idempotent via LinkName).
+        let second_plan = plan(&manifest, &mut mock).unwrap();
+        assert!(
+            second_plan.actions.is_empty(),
+            "expected converged PZ plan: {:?}",
+            second_plan.actions
+        );
+
+        // Removing a PZ-backed hostname prunes it cleanly.
+        manifest.application_hostnames = vec!["example.com".to_owned()];
+        let prune_plan = plan(&manifest, &mut mock).unwrap();
+        assert!(
+            prune_plan
+                .actions
+                .iter()
+                .any(|a| a.resource == "dns_record:api.example.com" && a.action == "remove")
+        );
+        apply_with_tls_delays(
+            &manifest,
+            &mut mock,
+            Some(&prune_plan.plan_hash),
+            &[Duration::ZERO],
+            &[Duration::ZERO],
+        )
+        .unwrap();
         assert!(plan(&manifest, &mut mock).unwrap().actions.is_empty());
     }
 
