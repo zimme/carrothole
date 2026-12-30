@@ -192,6 +192,7 @@ export function validateManifest(manifest) {
     "channel",
     "application_hostnames",
     "websocket_hosts",
+    "forward_client_ip",
     "manage_dns",
     "volume_size_gb",
     "application_name",
@@ -225,6 +226,8 @@ export function validateManifest(manifest) {
   }
   const manageDns = manifest.manage_dns ?? true;
   if (typeof manageDns !== "boolean") throw new Error("invalid manage_dns");
+  const forwardClientIp = manifest.forward_client_ip ?? true;
+  if (typeof forwardClientIp !== "boolean") throw new Error("invalid forward_client_ip");
   const mgmtHost = `carrothole.${manifest.domain}`;
   const seen = new Set([mgmtHost]);
   const appHosts = manifest.application_hostnames ?? [];
@@ -273,6 +276,7 @@ export function validateManifest(manifest) {
     volume_size_gb: volumeSize,
     application_hostnames: appHosts,
     websocket_hosts: wsHosts,
+    forward_client_ip: forwardClientIp,
     image_namespace: manifest.image_namespace ?? "zimme",
     image_name: manifest.image_name ?? "carrothole-host",
     application_name:
@@ -454,6 +458,9 @@ function buildEnv(manifest, appPzId, dnsZoneId, appCdn) {
   ];
   if (manifest.websocket_hosts.length > 0) {
     pairs.push(["CARROTHOLE_WEBSOCKET_HOSTS", [...manifest.websocket_hosts].sort().join(",")]);
+  }
+  if (manifest.forward_client_ip) {
+    pairs.push(["CARROTHOLE_FORWARD_CLIENT_IP", "true"]);
   }
   if (manifest.provisioning.mode === "integrated") {
     pairs.push(["CARROTHOLE_PROVISION_API_KEY_FILE", "/data/provision-api-key"]);

@@ -494,3 +494,74 @@ async fn strips_proxy_client_ip_and_via_headers() {
     drop(trigger);
     assert!(bridge.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn forward_client_ip_forwards_single_ip_and_drops_spoofed_or_list_headers() {
+    let (viewer, tunnel) = tokio::io::duplex(16 * 1024);
+    let (origin_io, mut origin_peer) = tokio::io::duplex(16 * 1024);
+    let origin_slot = Arc::new(Mutex::new(Some(origin_io)));
+    let connect_slot = origin_slot.clone();
+    let (trigger, token) = cancel_pair();
+    let bridge = tokio::spawn(bridge_http1(
+        TestStream(tunnel),
+        route().with_forward_client_ip(true),
+        move |_origin| {
+            let slot = connect_slot.clone();
+            async move {
+                slot.lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| io::Error::other("already used"))
+            }
+        },
+        HttpLimits::default(),
+        token,
+    ));
+
+    let origin = tokio::spawn(async move {
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = origin_peer.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&buf[..n]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        origin_peer
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&request).into_owned()
+    });
+
+    let mut viewer = viewer;
+    viewer
+        .write_all(
+            concat!(
+                "GET /check HTTP/1.1\r\n",
+                "Host: api.example.test\r\n",
+                "X-Forwarded-For: 203.0.113.42\r\n",
+                "X-Real-IP: 198.51.100.5\r\n",
+                "True-Client-IP: 198.51.100.1\r\n",
+                "Via: 1.1 attacker-proxy\r\n\r\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), viewer.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let forwarded = origin.await.unwrap().to_ascii_lowercase();
+    assert!(forwarded.contains("x-forwarded-for: 203.0.113.42\r\n"));
+    assert!(forwarded.contains("x-real-ip: 203.0.113.42\r\n"));
+    assert!(!forwarded.contains("198.51.100.5"));
+    assert!(!forwarded.contains("true-client-ip:"));
+    assert!(!forwarded.contains("via:"));
+    drop(trigger);
+    assert!(bridge.await.unwrap().is_ok());
+}

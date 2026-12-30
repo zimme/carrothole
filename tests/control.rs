@@ -598,6 +598,7 @@ async fn authenticated_owner_m3_sse_metrics_activity_stop_route_and_passkey_labe
             trusted_http_zone: None,
             integrated: None,
             provision_public_key: None,
+            forward_client_ip: false,
             websocket_hosts: Default::default(),
             public_http: false,
             quic: None,

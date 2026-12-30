@@ -32,6 +32,7 @@ pub const PUBLIC_UDP_PORTS: &str = "CARROTHOLE_PUBLIC_UDP_PORTS";
 pub const UDP_LOOPBACK: &str = "CARROTHOLE_UDP_LOOPBACK";
 pub const TCP_LOOPBACK: &str = "CARROTHOLE_TCP_LOOPBACK";
 pub const WEBSOCKET_HOSTS: &str = "CARROTHOLE_WEBSOCKET_HOSTS";
+pub const FORWARD_CLIENT_IP: &str = "CARROTHOLE_FORWARD_CLIENT_IP";
 pub const PUBLIC_HTTP: &str = "CARROTHOLE_PUBLIC_HTTP";
 pub const QUIC_LISTEN: &str = "CARROTHOLE_QUIC_LISTEN";
 pub const QUIC_CERT_DER: &str = "CARROTHOLE_QUIC_CERT_DER";
@@ -168,6 +169,7 @@ pub struct HostConfig {
     pub application_listen: SocketAddr,
     /// Explicit operator opt-in for approved routes on a non-loopback HTTP listener.
     pub public_http: bool,
+    pub forward_client_ip: bool,
     pub websocket_hosts: BTreeSet<String>,
     /// Offline owner key commitment that authorizes recovery and owner commands.
     pub owner_public_key: OwnerKeyCommitment,
@@ -343,6 +345,7 @@ impl HostConfig {
             }
         }
         let public_http = optional_bool(&get, PUBLIC_HTTP)?;
+        let forward_client_ip = optional_bool(&get, FORWARD_CLIENT_IP)?;
         let udp_loopback = optional_bool(&get, UDP_LOOPBACK)?;
         let tcp_loopback = optional_bool(&get, TCP_LOOPBACK)?;
         let ephemeral = optional_bool(&get, QUIC_EPHEMERAL)?;
@@ -448,6 +451,7 @@ impl HostConfig {
             management_listen,
             application_listen,
             public_http,
+            forward_client_ip,
             websocket_hosts,
             owner_public_key,
             quic,

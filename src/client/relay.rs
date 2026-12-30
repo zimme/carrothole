@@ -385,7 +385,7 @@ async fn dispatch<S: ReliableStream>(
             };
             let _ = bridge_http1(
                 stream,
-                route.with_websocket(true),
+                route.with_websocket(true).with_forward_client_ip(true),
                 move |_| tokio::net::TcpStream::connect(local),
                 Default::default(),
                 token,

@@ -250,6 +250,9 @@ fn desired_env(
         ),
         ("CARROTHOLE_STATE_DIR".to_owned(), "/data/state".to_owned()),
     ];
+    if manifest.forward_client_ip {
+        entries.push(("CARROTHOLE_FORWARD_CLIENT_IP".to_owned(), "true".to_owned()));
+    }
     if !manifest.websocket_hosts.is_empty() {
         let mut ws_hosts = manifest.websocket_hosts.clone();
         ws_hosts.sort();
@@ -1626,6 +1629,7 @@ mod tests {
             channel: ReleaseChannel::Rc,
             application_hostnames: vec!["api.example.com".to_owned()],
             websocket_hosts: Vec::new(),
+            forward_client_ip: true,
             manage_dns: true,
             volume_size_gb: 1,
             application_name: None,
@@ -2135,6 +2139,20 @@ mod tests {
         assert_eq!(
             app["containerTemplates"][0]["volumeMounts"][0]["mountPath"],
             "/data"
+        );
+        let env_vars = app["containerTemplates"][0]["environmentVariables"]
+            .as_array()
+            .unwrap();
+        assert!(
+            env_vars.contains(&json!({"name": "CARROTHOLE_FORWARD_CLIENT_IP", "value": "true"}))
+        );
+        let mut disabled = test_manifest();
+        disabled.forward_client_ip = false;
+        let disabled_env = desired_env(&disabled, None, None, None);
+        assert!(
+            !disabled_env
+                .iter()
+                .any(|e| e["name"] == "CARROTHOLE_FORWARD_CLIENT_IP")
         );
         for probe in ["liveness", "readiness", "startup"] {
             assert_eq!(

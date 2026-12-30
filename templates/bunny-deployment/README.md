@@ -68,8 +68,13 @@ the hostname.
 ## Day 1+ changes (declarative GitOps)
 
 1. Edit `carrothole.json` (version, `image_digest`, `channel`, `application_hostnames`,
-   `websocket_hosts`, or `provisioning`). Set `websocket_hosts` to the exact subset of
-   `application_hostnames` (up to 128 entries) that require viewer WebSocket upgrades.
+   `websocket_hosts`, `forward_client_ip`, or `provisioning`). Set `websocket_hosts` to
+   the exact subset of `application_hostnames` (up to 128 entries) that require viewer
+   WebSocket upgrades. `forward_client_ip` defaults to `true` on Bunny CDN-only
+   deployments so origins receive canonical `X-Forwarded-For` and `X-Real-IP` headers
+   from Bunny's edge (set `"forward_client_ip": false` to disable). Backends that
+   enforce trusted proxies (such as Home Assistant) need `use_x_forwarded_for: true`
+   and `trusted_proxies: [127.0.0.1, ::1]`.
 2. Open a pull request. The secret-free `Check deployment` workflow verifies the release
    manifest with `carrothole --validate carrothole.json`.
 3. Merge and push a CalVer tag (recommended, for example `2026.12.27` or

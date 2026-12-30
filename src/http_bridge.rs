@@ -80,6 +80,7 @@ impl Body for CountedIncoming {
 pub struct HttpRoute {
     public_host: String,
     websocket: bool,
+    forward_client_ip: bool,
     origin: Origin,
 }
 
@@ -99,6 +100,7 @@ impl HttpRoute {
         Ok(Self {
             public_host,
             websocket: false,
+            forward_client_ip: false,
             origin: Origin {
                 scheme,
                 host: origin_host,
@@ -109,6 +111,11 @@ impl HttpRoute {
 
     pub fn with_websocket(mut self, enabled: bool) -> Self {
         self.websocket = enabled;
+        self
+    }
+
+    pub fn with_forward_client_ip(mut self, enabled: bool) -> Self {
+        self.forward_client_ip = enabled;
         self
     }
 
@@ -282,7 +289,12 @@ where
 {
     validate_request(&request, &route, limits.body_bytes)?;
     let upgrade = websocket::Handshake::parse(&mut request)?;
-    sanitize_request_headers(request.headers_mut(), &route.public_host, &route.origin)?;
+    sanitize_request_headers(
+        request.headers_mut(),
+        &route.public_host,
+        &route.origin,
+        route.forward_client_ip,
+    )?;
     if upgrade.is_some() {
         websocket::restore(request.headers_mut());
     }
@@ -528,11 +540,29 @@ fn validate_headers(headers: &HeaderMap) -> Result<(), HttpError> {
     Ok(())
 }
 
+fn trusted_single_client_ip(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all("x-forwarded-for").iter();
+    let only = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = only.to_str().ok()?.trim();
+    if text.is_empty() || text.contains(',') || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let addr: std::net::IpAddr = text.parse().ok()?;
+    Some(addr.to_string())
+}
+
 fn sanitize_request_headers(
     headers: &mut HeaderMap,
     public_host: &str,
     origin: &Origin,
+    forward_client_ip: bool,
 ) -> Result<(), HttpError> {
+    let client_ip = forward_client_ip
+        .then(|| trusted_single_client_ip(headers))
+        .flatten();
     let connection_fields = connection_nominees(headers)?;
     for name in connection_fields {
         headers.remove(name);
@@ -580,6 +610,11 @@ fn sanitize_request_headers(
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static("https"),
     );
+    if let Some(ip) = client_ip {
+        let value = HeaderValue::from_str(&ip).map_err(|_| HttpError::InvalidHeaders)?;
+        headers.insert(HeaderName::from_static("x-forwarded-for"), value.clone());
+        headers.insert(HeaderName::from_static("x-real-ip"), value);
+    }
     Ok(())
 }
 
@@ -822,7 +857,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 8080,
         };
-        assert!(sanitize_request_headers(&mut headers, "api.example.test", &origin).is_ok());
+        assert!(sanitize_request_headers(&mut headers, "api.example.test", &origin, false).is_ok());
         for stripped in [
             "true-client-ip",
             "cf-connecting-ip",
@@ -855,5 +890,69 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("https")
         );
+    }
+
+    #[test]
+    fn forward_client_ip_accepts_only_a_single_valid_x_forwarded_for_ip() {
+        let origin = Origin {
+            scheme: OriginScheme::Http,
+            host: "127.0.0.1".into(),
+            port: 8123,
+        };
+        for valid in ["203.0.113.42", "2001:0db8::1"] {
+            let expected = valid.parse::<std::net::IpAddr>().unwrap().to_string();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", HeaderValue::from_str(valid).unwrap());
+            headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.9"));
+            headers.insert("true-client-ip", HeaderValue::from_static("198.51.100.10"));
+            headers.insert(
+                "cf-connecting-ip",
+                HeaderValue::from_static("198.51.100.11"),
+            );
+            headers.insert("forwarded", HeaderValue::from_static("for=198.51.100.12"));
+            headers.insert("via", HeaderValue::from_static("1.1 spoof"));
+            headers.insert("x-carrothole-internal", HeaderValue::from_static("secret"));
+            sanitize_request_headers(&mut headers, "ha.example.test", &origin, true).unwrap();
+            assert_eq!(
+                headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                headers.get("x-real-ip").and_then(|v| v.to_str().ok()),
+                Some(expected.as_str())
+            );
+            for stripped in [
+                "true-client-ip",
+                "cf-connecting-ip",
+                "forwarded",
+                "via",
+                "x-carrothole-internal",
+            ] {
+                assert!(!headers.contains_key(stripped), "leaked {stripped}");
+            }
+        }
+
+        // Comma-separated lists, malformed values, and duplicate headers fail closed.
+        let mut comma = HeaderMap::new();
+        comma.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.1, 198.51.100.2"),
+        );
+        sanitize_request_headers(&mut comma, "ha.example.test", &origin, true).unwrap();
+        assert!(!comma.contains_key("x-forwarded-for"));
+        assert!(!comma.contains_key("x-real-ip"));
+
+        let mut bad = HeaderMap::new();
+        bad.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        sanitize_request_headers(&mut bad, "ha.example.test", &origin, true).unwrap();
+        assert!(!bad.contains_key("x-forwarded-for"));
+        assert!(!bad.contains_key("x-real-ip"));
+
+        let mut dup = HeaderMap::new();
+        dup.append("x-forwarded-for", HeaderValue::from_static("203.0.113.1"));
+        dup.append("x-forwarded-for", HeaderValue::from_static("203.0.113.2"));
+        sanitize_request_headers(&mut dup, "ha.example.test", &origin, true).unwrap();
+        assert!(!dup.contains_key("x-forwarded-for"));
+        assert!(!dup.contains_key("x-real-ip"));
     }
 }

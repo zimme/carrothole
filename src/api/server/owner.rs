@@ -1179,6 +1179,7 @@ mod tests {
             application_enabled: false,
             integrated: false,
             activity: Default::default(),
+            forward_client_ip: false,
             websocket_hosts: Default::default(),
             tcp_exposure: Default::default(),
             udp_exposure: Default::default(),

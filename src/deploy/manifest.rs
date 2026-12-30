@@ -92,6 +92,8 @@ pub struct HostManifest {
     #[serde(default)]
     pub websocket_hosts: Vec<String>,
     #[serde(default = "default_true")]
+    pub forward_client_ip: bool,
+    #[serde(default = "default_true")]
     pub manage_dns: bool,
     #[serde(default = "default_volume_size")]
     pub volume_size_gb: u32,
@@ -502,6 +504,7 @@ mod tests {
             channel: ReleaseChannel::Stable,
             application_hostnames: vec!["api.example.com".to_owned()],
             websocket_hosts: Vec::new(),
+            forward_client_ip: true,
             manage_dns: true,
             volume_size_gb: 1,
             application_name: None,

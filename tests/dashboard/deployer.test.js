@@ -301,6 +301,9 @@ test('validateManifest enforces invariants including websocket_hosts', () => {
     validateManifest(validManifest({ application_hostnames: tooMany, websocket_hosts: tooMany })),
   );
   assert.throws(() => validateManifest(validManifest({ unknown: true })));
+  assert.equal(validateManifest(validManifest()).forward_client_ip, true);
+  assert.equal(validateManifest(validManifest({ forward_client_ip: false })).forward_client_ip, false);
+  assert.throws(() => validateManifest(validManifest({ forward_client_ip: 'yes' })));
 });
 
 test('reconcile configures CARROTHOLE_WEBSOCKET_HOSTS and EnableWebSockets on application Pull Zone', async () => {
@@ -350,6 +353,10 @@ test('reconcile configures CARROTHOLE_WEBSOCKET_HOSTS and EnableWebSockets on ap
   assert.deepEqual(
     envVars.find((e) => e.name === 'CARROTHOLE_WEBSOCKET_HOSTS'),
     { name: 'CARROTHOLE_WEBSOCKET_HOSTS', value: 'api.example.com' },
+  );
+  assert.deepEqual(
+    envVars.find((e) => e.name === 'CARROTHOLE_FORWARD_CLIENT_IP'),
+    { name: 'CARROTHOLE_FORWARD_CLIENT_IP', value: 'true' },
   );
   const appPolicy = calls.find((c) => c.url === 'https://api.bunny.net/pullzone/11' && c.method === 'POST');
   assert.equal(appPolicy.body.EnableWebSockets, true);

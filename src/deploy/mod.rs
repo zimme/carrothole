@@ -481,6 +481,7 @@ pub fn run_initial_setup(args: &[&str]) -> bool {
                 channel,
                 application_hostnames: Vec::new(),
                 websocket_hosts: Vec::new(),
+                forward_client_ip: true,
                 manage_dns: true,
                 volume_size_gb: 1,
                 application_name: None,

@@ -43,7 +43,11 @@ worker immediately. Before forwarding to an origin, the HTTP bridge strips hop-b
 internal `x-carrothole-*`, and proxy forwarding/client-IP spoofing headers
 (`forwarded`, `x-forwarded-*`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`,
 `x-client-ip`, `x-originating-ip`, `via`), setting `x-forwarded-host` and
-`x-forwarded-proto: https` from the validated route. Preserve backpressure and
+`x-forwarded-proto: https` from the validated route. When
+`CARROTHOLE_FORWARD_CLIENT_IP=true` is configured behind a non-bypassable CDN edge
+(default `true` for Bunny Magic Containers CDN-only deployments), a single strictly
+parsed `x-forwarded-for` IP is re-emitted canonically as `x-forwarded-for` and
+`x-real-ip` while all other forwarding headers remain stripped. Preserve backpressure and
 propagate cancellation.
 See [HTTP tests](../tests/http_bridge.rs) and [cleanup timing](development.md#http-through-a-separate-application-cdn).
 

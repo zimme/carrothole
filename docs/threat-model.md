@@ -9,7 +9,12 @@
 - Reject ambiguous hostnames, spoofed forwarding fields, proxy client-IP spoofing
   headers (`true-client-ip`, `cf-connecting-ip`, `x-client-ip`, `x-originating-ip`,
   `x-real-ip`, `forwarded`, `x-forwarded-*`, `via`), `x-carrothole-*` headers, and
-  hop-by-hop headers. Enforce exact grants, protocol and public port. Restrict
+  hop-by-hop headers. Only when `CARROTHOLE_FORWARD_CLIENT_IP=true` is explicitly set
+  behind a non-bypassable CDN edge (enabled by default in Bunny Magic Containers
+  CDN-only deployments, where zero direct public ports exist) does the host accept a
+  single, strictly parsed `X-Forwarded-For` IP and re-emit canonical `X-Forwarded-For`
+  and `X-Real-IP` headers (failing closed on comma lists, duplicates, or malformed
+  values). Enforce exact grants, protocol and public port. Restrict
   `websocket_hosts` to at most 128 FQDNs inside `application_hostnames` (never the
   management hostname). Limit origins to loopback unless private networking is
   explicitly authorized. Keep management off application ingress.

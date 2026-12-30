@@ -55,6 +55,19 @@ Wildcards, duplicates, the management hostname, blank values, and more than 128 
 fail startup. Each name still requires an active HTTP lease, and the application CDN
 must independently pass upgrades. Connector WSS works independently.
 
+### Client IP forwarding (`X-Forwarded-For` / `X-Real-IP`)
+
+Standalone `carrothole-host` defaults `CARROTHOLE_FORWARD_CLIENT_IP` to `false` and
+strips every client-IP forwarding header to prevent spoofing on direct-ingress hosts.
+Set `CARROTHOLE_FORWARD_CLIENT_IP=true` only when the host is reachable exclusively
+through a trusted CDN edge that overwrites `X-Forwarded-For` with a single visitor IP.
+Bunny Magic Containers CDN-only deployments expose no direct public ports and set
+`forward_client_ip: true` by default in `carrothole.json` (set
+`"forward_client_ip": false` to disable). Backends that strictly enforce trusted
+proxies (such as Home Assistant) require `use_x_forwarded_for: true` and
+`trusted_proxies: [127.0.0.1, ::1]` so they accept proxied requests and log real
+visitor IPs.
+
 ### TCP and UDP routes
 
 - **Local loopback testing:** opt in with `CARROTHOLE_TCP_LOOPBACK=true` or

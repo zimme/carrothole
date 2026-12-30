@@ -681,10 +681,21 @@ fn run(
                 }
             }
         }
+        for outcome in &outcomes {
+            if outcome.condition == controllers::Condition::Programmed
+                && outcome.message == "route re-established"
+            {
+                eprintln!(
+                    "carrothole-controller: re-established route {}",
+                    outcome.key.route_name
+                );
+            }
+        }
         let next_diagnostic = format_diagnostics(&outcomes, &executor.last_errors);
         if next_diagnostic != last_diagnostic {
-            if let Some(line) = &next_diagnostic {
-                eprintln!("{line}");
+            match &next_diagnostic {
+                Some(line) => eprintln!("{line}"),
+                None => eprintln!("carrothole-controller: all routes programmed"),
             }
             last_diagnostic = next_diagnostic;
         }

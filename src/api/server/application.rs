@@ -482,9 +482,14 @@ fn viewer_route(
     name: &str,
     dynamic_http: bool,
     websocket_hosts: &BTreeSet<String>,
+    forward_client_ip: bool,
 ) -> Option<HttpRoute> {
     let route = HttpRoute::new(name, OriginScheme::Http, name, 80).ok()?;
-    Some(route.with_websocket(!dynamic_http && websocket_hosts.contains(name)))
+    Some(
+        route
+            .with_websocket(!dynamic_http && websocket_hosts.contains(name))
+            .with_forward_client_ip(forward_client_ip),
+    )
 }
 
 impl Registry {
@@ -514,10 +519,11 @@ impl Registry {
         &self,
         name: &str,
         websocket_hosts: &BTreeSet<String>,
+        forward_client_ip: bool,
     ) -> Option<(Arc<Lease>, HttpRoute, InFlightGuard)> {
         let lease = self.routes.lock().ok()?.get(name)?.upgrade()?;
         lease.gate.status().is_none().then_some(())?;
-        let route = viewer_route(name, lease.dynamic_http, websocket_hosts)?;
+        let route = viewer_route(name, lease.dynamic_http, websocket_hosts, forward_client_ip)?;
         let guard = lease.enter_in_flight();
         Some((lease, route, guard))
     }
@@ -526,9 +532,11 @@ impl Registry {
         &self,
         name: &str,
         websocket_hosts: &BTreeSet<String>,
+        forward_client_ip: bool,
     ) -> Option<(Arc<Lease>, HttpRoute, InFlightGuard)> {
         for _ in 0..3 {
-            let (lease, route, guard) = self.current_entry(name, websocket_hosts)?;
+            let (lease, route, guard) =
+                self.current_entry(name, websocket_hosts, forward_client_ip)?;
             if !lease.cancel.is_cancelled() && lease.runtime.current(&lease.auth).await {
                 return Some((lease, route, guard));
             }
@@ -563,6 +571,7 @@ impl Registry {
         &self,
         mut req: http::Request<hyper::body::Incoming>,
         websocket_hosts: &BTreeSet<String>,
+        forward_client_ip: bool,
     ) -> http::Response<http_bridge::ProxyBody> {
         let started = Instant::now();
         let fallback_site = self.site.get().and_then(Weak::upgrade);
@@ -585,7 +594,10 @@ impl Registry {
             }
             return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
         };
-        let Some((lease, route, guard)) = self.resolve_live(&name, websocket_hosts).await else {
+        let Some((lease, route, guard)) = self
+            .resolve_live(&name, websocket_hosts, forward_client_ip)
+            .await
+        else {
             if let Some(site) = fallback_site {
                 let ttfb_us = started.elapsed().as_micros() as u64;
                 site.metrics.record_http_response(
@@ -817,16 +829,16 @@ mod tests {
         let plain_route = HttpRoute::new(name, OriginScheme::Http, name, 80).unwrap();
 
         assert_eq!(
-            viewer_route(name, true, &allowlist),
+            viewer_route(name, true, &allowlist, false),
             Some(plain_route.clone())
         );
         assert_eq!(
-            viewer_route(name, false, &allowlist),
+            viewer_route(name, false, &allowlist, false),
             Some(plain_route.clone().with_websocket(true)),
         );
         assert_eq!(
-            viewer_route(name, false, &BTreeSet::new()),
-            Some(plain_route)
+            viewer_route(name, false, &BTreeSet::new(), true),
+            Some(plain_route.with_forward_client_ip(true))
         );
     }
 }

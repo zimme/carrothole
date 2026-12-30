@@ -48,7 +48,9 @@ bucket, or Bunny API keys in GitHub are required. With an AI agent, follow
   [automatic HTTP names](provisioning.md), use a scoped runtime key (or the
   [isolated worker](provision-worker.md)). Static deployments need no host token.
 - **Host environment variables and WebSocket hosts:** see [configuration](configuration.md)
-  for `websocket_hosts` / `CARROTHOLE_WEBSOCKET_HOSTS`, TCP/UDP ports, and direct QUIC
+  for `websocket_hosts` / `CARROTHOLE_WEBSOCKET_HOSTS`, `forward_client_ip` /
+  `CARROTHOLE_FORWARD_CLIENT_IP` (default `true` on Bunny CDN-only deployments; set
+  `"forward_client_ip": false` to disable), TCP/UDP ports, and direct QUIC
   transport. In `carrothole.json`, `websocket_hosts` (up to 128 exact FQDNs within
   `application_hostnames`) sets `CARROTHOLE_WEBSOCKET_HOSTS` and enables
   `EnableWebSockets` on the application Pull Zone only when non-empty.

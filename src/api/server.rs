@@ -63,6 +63,7 @@ struct Management {
     application: Arc<application::Registry>,
     activity: Arc<devices::Activity>,
     application_enabled: bool,
+    forward_client_ip: bool,
     integrated: bool,
     websocket_hosts: std::collections::BTreeSet<String>,
     tcp_exposure: crate::config::PortExposure,
@@ -452,7 +453,9 @@ async fn serve(
                             }
                         }
                     } else {
-                        site.application.serve(request, &site.websocket_hosts).await
+                        site.application
+                            .serve(request, &site.websocket_hosts, site.forward_client_ip)
+                            .await
                     };
                     Ok::<_, Infallible>(response)
                 }
@@ -673,6 +676,7 @@ pub async fn run(config: HostConfig) -> io::Result<()> {
         wss,
         application: Default::default(),
         application_enabled,
+        forward_client_ip: config.forward_client_ip,
         integrated: config.integrated.is_some(),
         activity: Default::default(),
         websocket_hosts: config.websocket_hosts,
