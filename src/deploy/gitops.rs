@@ -249,7 +249,7 @@ fn is_valid_github_token(token: &str) -> bool {
     t.len() >= 20
         && t.len() <= 255
         && !t.contains(char::is_whitespace)
-        && (t.starts_with("github_pat_") || t.starts_with("ghp_"))
+        && t.starts_with("github_pat_")
 }
 
 struct EchoGuard;
@@ -273,10 +273,16 @@ impl Drop for EchoGuard {
     }
 }
 
-fn read_token_tty(pat_url: &str) -> Result<Zeroizing<String>, String> {
-    eprintln!("Create a fine-grained read-only GitHub token (contents:read on this repo only):");
-    eprintln!("  {pat_url}");
-    eprint!("Paste token (hidden): ");
+fn read_token_tty(pat_url: &str, repo: &str) -> Result<Zeroizing<String>, String> {
+    eprintln!("Create a fine-grained read-only GitHub token for {repo}:");
+    eprintln!("  1. Open: {pat_url}");
+    eprintln!(
+        "  2. Under Repository access, choose \"Only select repositories\" and select ONLY \"{repo}\"."
+    );
+    eprintln!(
+        "  3. Confirm Repository permissions has only \"Contents: Read-only\" (Metadata: Read-only is added automatically)."
+    );
+    eprint!("Paste fine-grained token (github_pat_..., hidden): ");
     let _ = io::stderr().flush();
     let _guard = EchoGuard::disable();
     let mut buf = Zeroizing::new(String::new());
@@ -287,7 +293,10 @@ fn read_token_tty(pat_url: &str) -> Result<Zeroizing<String>, String> {
     eprintln!();
     let trimmed = Zeroizing::new(buf.trim().to_owned());
     if !is_valid_github_token(&trimmed) {
-        return Err("expected a GitHub token starting with github_pat_ or ghp_".to_owned());
+        return Err(
+            "expected a fine-grained GitHub token starting with github_pat_ (classic ghp_ tokens cannot be scoped to a single repository)"
+                .to_owned(),
+        );
     }
     Ok(trimmed)
 }
@@ -370,6 +379,7 @@ fn handoff_response(
 /// AI chat, shell history, argv, or stdout.
 async fn read_token_browser(
     pat_url: &str,
+    repo: &str,
     open_browser: bool,
     ready_tx: Option<oneshot::Sender<String>>,
 ) -> Result<Zeroizing<String>, String> {
@@ -398,6 +408,7 @@ async fn read_token_browser(
     let tx = Arc::new(Mutex::new(Some(tx)));
     let expected_nonce = Arc::new(nonce);
     let pat_link = Arc::new(pat_url.to_owned());
+    let repo_name = Arc::new(repo.to_owned());
 
     let accept_loop = async move {
         loop {
@@ -407,10 +418,12 @@ async fn read_token_browser(
             let tx = Arc::clone(&tx);
             let expected_nonce = Arc::clone(&expected_nonce);
             let pat_link = Arc::clone(&pat_link);
+            let repo_name = Arc::clone(&repo_name);
             let service = service_fn(move |req: Request<hyper::body::Incoming>| {
                 let tx = Arc::clone(&tx);
                 let expected_nonce = Arc::clone(&expected_nonce);
                 let pat_link = Arc::clone(&pat_link);
+                let repo_name = Arc::clone(&repo_name);
                 async move {
                     let host_header = req
                         .headers()
@@ -441,9 +454,10 @@ async fn read_token_browser(
                     }
                     if req.method() == Method::GET && req.uri().path() == "/setup" {
                         let escaped_pat = html_escape(&pat_link);
+                        let escaped_repo = html_escape(&repo_name);
                         let escaped_nonce = html_escape(expected_nonce.as_str());
                         let html = format!(
-                            "<!doctype html><html><body style=\"font-family:system-ui;max-width:520px;margin:48px auto\"><h2>Carrothole GitOps Token</h2><p>1. <a href=\"{escaped_pat}\" target=\"_blank\" rel=\"noreferrer\">Open pre-filled GitHub token page</a>, select only your deployment repo, and generate the token.</p><p>2. Paste it below. It goes directly into Bunny encrypted secrets and never touches AI chat or logs.</p><form method=\"POST\" action=\"/submit?nonce={escaped_nonce}\"><input type=\"password\" name=\"token\" required placeholder=\"github_pat_...\" style=\"width:100%;padding:8px\"/><button type=\"submit\" style=\"margin-top:12px;padding:8px 16px\">Save to Bunny</button></form></body></html>",
+                            "<!doctype html><html><body style=\"font-family:system-ui;max-width:560px;margin:48px auto;line-height:1.45\"><h2>Carrothole GitOps Token</h2><p>1. <a href=\"{escaped_pat}\" target=\"_blank\" rel=\"noreferrer\">Open pre-filled GitHub token page</a>.</p><p>GitHub's pre-filled link cannot pre-select a repository, so check both settings before generating:</p><ul><li><strong>Repository access:</strong> choose <strong>Only select repositories</strong> and select ONLY <code>{escaped_repo}</code>.</li><li><strong>Repository permissions:</strong> confirm only <strong>Contents: Read-only</strong> is selected (GitHub adds <strong>Metadata: Read-only</strong> automatically).</li></ul><p>2. Paste the resulting <code>github_pat_...</code> token below. It goes directly into Bunny encrypted secrets and never touches AI chat or logs (classic <code>ghp_</code> tokens are rejected).</p><form method=\"POST\" action=\"/submit?nonce={escaped_nonce}\"><input type=\"password\" name=\"token\" required placeholder=\"github_pat_...\" style=\"width:100%;padding:8px\"/><button type=\"submit\" style=\"margin-top:12px;padding:8px 16px\">Save to Bunny</button></form></body></html>",
                         );
                         return Ok(handoff_response(
                             StatusCode::OK,
@@ -489,7 +503,9 @@ async fn read_token_browser(
                             return Ok(handoff_response(
                                 StatusCode::BAD_REQUEST,
                                 "text/plain; charset=utf-8",
-                                Bytes::from_static(b"invalid GitHub token format"),
+                                Bytes::from_static(
+                                    b"expected a fine-grained GitHub token starting with github_pat_ (classic ghp_ tokens are rejected)",
+                                ),
                             ));
                         }
                         if let Some(sender) = tx.lock().await.take() {
@@ -569,26 +585,32 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// so calling it from inside `#[tokio::main]` never panics with nested `block_on`.
 fn run_browser_handoff_blocking(
     pat_url: &str,
+    repo: &str,
     open_browser: bool,
     ready_tx: Option<oneshot::Sender<String>>,
 ) -> Result<Zeroizing<String>, String> {
     let pat_url = pat_url.to_owned();
+    let repo = repo.to_owned();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("failed to start loopback server: {err}"))?;
-        rt.block_on(read_token_browser(&pat_url, open_browser, ready_tx))
+        rt.block_on(read_token_browser(&pat_url, &repo, open_browser, ready_tx))
     })
     .join()
     .map_err(|_| "loopback token handoff thread terminated unexpectedly".to_owned())?
 }
 
-fn capture_github_token(pat_url: &str, no_browser: bool) -> Result<Zeroizing<String>, String> {
+fn capture_github_token(
+    pat_url: &str,
+    repo: &str,
+    no_browser: bool,
+) -> Result<Zeroizing<String>, String> {
     if !no_browser {
-        return run_browser_handoff_blocking(pat_url, true, None);
+        return run_browser_handoff_blocking(pat_url, repo, true, None);
     }
-    read_token_tty(pat_url)
+    read_token_tty(pat_url, repo)
 }
 
 fn find_existing_webhook_id(repo: &str, webhook_url: &str) -> Option<u64> {
@@ -715,7 +737,7 @@ pub fn rotate_github_token(
         .ok_or_else(|| format!("Edge Script '{script_name}' not found"))?;
     let slug = manifest.domain.replace('.', "-");
     let pat_url = build_pat_url(repo, &slug);
-    let token = capture_github_token(&pat_url, no_browser)?;
+    let token = capture_github_token(&pat_url, repo, no_browser)?;
     push_script_secrets(profile, script_id, &[("GITHUB_READ_TOKEN", token.as_str())])?;
     Ok(GitOpsOutcome {
         script_id,
@@ -814,7 +836,7 @@ pub fn setup_gitops(
     // aborted or timed-out prompt never leaves an orphaned API key behind.
     let mut github_token = None;
     if !opts.public_repo && !opts.skip_github_token {
-        github_token = Some(capture_github_token(&pat_url, opts.no_browser)?);
+        github_token = Some(capture_github_token(&pat_url, &opts.repo, opts.no_browser)?);
     }
 
     let key_name = format!(
@@ -867,6 +889,11 @@ mod tests {
             "github_pat",
             "A".repeat(30)
         )));
+        assert!(!is_valid_github_token(&format!(
+            "{}_{}",
+            "ghp",
+            "A".repeat(36)
+        )));
         assert!(!is_valid_github_token("short"));
         assert!(!is_valid_github_token(
             "invalid_prefix_12345678901234567890"
@@ -879,15 +906,21 @@ mod tests {
         let (ready_tx, ready_rx) = oneshot::channel();
         let pat_url = "https://github.com/settings/personal-access-tokens/new";
         let server_task = tokio::task::spawn_blocking(move || {
-            run_browser_handoff_blocking(pat_url, false, Some(ready_tx))
+            run_browser_handoff_blocking(
+                pat_url,
+                "octocat/example-carrothole",
+                false,
+                Some(ready_tx),
+            )
         });
 
         let setup_url = ready_rx.await.unwrap();
         let (origin, nonce) = setup_url.split_once("/setup?nonce=").unwrap();
         let addr = origin.strip_prefix("http://").unwrap();
         let synthetic = format!("{}_{}", "github_pat", "Z".repeat(24));
+        let classic = format!("{}_{}", "ghp", "B".repeat(36));
 
-        // Verify GET /setup serves the HTML form with security headers.
+        // Verify GET /setup serves the HTML form with security headers and repo scoping guidance.
         let mut get_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let get_req = format!(
             "GET /setup?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -901,6 +934,9 @@ mod tests {
             .unwrap();
         let get_text = String::from_utf8_lossy(&get_resp);
         assert!(get_text.contains("200 OK"));
+        assert!(get_text.contains("octocat/example-carrothole"));
+        assert!(get_text.contains("Only select repositories"));
+        assert!(get_text.contains("Contents: Read-only"));
         let get_lower = get_text.to_ascii_lowercase();
         assert!(get_lower.contains("x-frame-options: deny"));
         assert!(get_lower.contains("x-content-type-options: nosniff"));
@@ -951,6 +987,22 @@ mod tests {
                 .unwrap();
             assert!(String::from_utf8_lossy(&bad_resp).contains("403 Forbidden"));
         }
+
+        // Verify POST /submit rejects classic ghp_ tokens with 400 Bad Request.
+        let classic_body = format!("token={classic}");
+        let mut classic_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let classic_req = format!(
+            "POST /submit?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{classic_body}",
+            classic_body.len()
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut classic_stream, classic_req.as_bytes())
+            .await
+            .unwrap();
+        let mut classic_resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut classic_stream, &mut classic_resp)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&classic_resp).contains("400 Bad Request"));
 
         // Verify POST /submit with valid Host and Origin returns the token cleanly.
         let mut post_stream = tokio::net::TcpStream::connect(addr).await.unwrap();

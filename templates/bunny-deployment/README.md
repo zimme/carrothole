@@ -33,8 +33,12 @@ The command handles everything in one leak-free pass:
   memory, deploys the pull-based Bunny Edge Script reconciler, stores both values in
   Bunny's encrypted write-only Edge Script secrets, and registers the GitHub webhook.
 - For private repositories, opens a local one-shot loopback form with a pre-filled
-  GitHub fine-grained PAT link (`contents: read` on this repo only) so the token goes
-  directly into Bunny without touching AI chat, shell history, or logs.
+  GitHub fine-grained PAT link (`contents: read`) so the token goes directly into Bunny
+  without touching AI chat, shell history, or logs. Because GitHub's pre-filled link
+  cannot pre-select a repository, choose **Repository access: Only select repositories
+  -> `<owner/repo>`**, confirm **Contents: Read-only** (**Metadata: Read-only** is
+  added automatically), and paste the fine-grained `github_pat_` token (classic `ghp_`
+  tokens are rejected).
 
 Pass `--public-repo` for public deployment repositories (no GitHub read token needed),
 `--no-gitops` to skip the Edge Script and manage deploys manually via

@@ -23,6 +23,11 @@ When the user asks to set up Carrothole on `<domain>` from an empty folder:
    `CARROTHOLE_VERSION=<version>` to `install.sh` for `-rc.N` pre-releases) and run
    `carrothole --initial-setup`. Do not ask the user to install OpenTofu or Terraform,
    do not create an S3 state Storage Zone, and do not put Bunny secrets in GitHub.
+   When `--initial-setup` opens the local GitHub token form for a private repo, remind
+   the user that GitHub's pre-filled link cannot pre-select a single repository, so
+   they must choose **Repository access: Only select repositories -> `<owner/repo>`**
+   and confirm **Repository permissions: Contents: Read-only** (fine-grained
+   `github_pat_` only; classic `ghp_` tokens are rejected).
 4. After `--initial-setup` finishes and the deployment repo is pushed, probe
    `https://carrothole.<domain>/healthz` and
    `https://carrothole.<domain>/.well-known/carrothole`. If `pending_tls` is non-empty,
@@ -57,7 +62,7 @@ while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
 
 ## WebSocket hosts and GitOps pruning
 
-`carrothole --validate carrothole.json` enforces `websocket_hosts` rules (optional strict subset of `application_hostnames`, max 128). Reconciliation updates `EnableWebSockets` on the application Pull Zone accordingly and safely prunes orphaned custom hostnames and `carrothole-managed` DNS CNAME records while preserving system, management, worker, and un-zoned integrated hostnames.
+`carrothole --validate carrothole.json` enforces `websocket_hosts` rules (optional strict subset of `application_hostnames`, max 128). Reconciliation updates `EnableWebSockets` on the application Pull Zone accordingly and safely prunes orphaned custom hostnames and `carrothole-managed` DNS records (PZ and legacy CNAME) while preserving system, management, worker, and un-zoned integrated hostnames.
 
 ## Commands
 

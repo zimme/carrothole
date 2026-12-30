@@ -38,8 +38,12 @@ carrothole --initial-setup \
 4. Mints a resource-pinned scoped Bunny API key (`POST /apikey/scoped`) and random
    webhook secret strictly in memory, deploys the Bunny Edge Script reconciler
    (`src/deploy/deployer.js`), uploads write-only encrypted secrets, optionally captures
-   a fine-grained read-only GitHub PAT (`contents: read`) through a one-shot loopback
-   browser form (or echo-off TTY prompt), and registers the GitHub webhook over stdin.
+   a fine-grained read-only GitHub PAT (`github_pat_` only; classic `ghp_` tokens are
+   rejected) through a one-shot loopback browser form (or echo-off TTY prompt), and
+   registers the GitHub webhook over stdin. Because GitHub's pre-filled link cannot
+   pre-select a repository, select **Repository access: Only select repositories ->
+   `<owner/repo>`** and confirm **Repository permissions: Contents: Read-only**
+   (**Metadata: Read-only** is added automatically).
    (Note: `SeenDeliveries` anti-replay in `src/deploy/deployer.js` is isolate-local; see
    [threat model](threat-model.md#gitops-deployment-and-local-tooling).)
 
