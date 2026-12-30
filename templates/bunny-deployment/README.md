@@ -74,7 +74,8 @@ the hostname.
    deployments so origins receive canonical `X-Forwarded-For` and `X-Real-IP` headers
    from Bunny's edge (set `"forward_client_ip": false` to disable). Backends that
    enforce trusted proxies (such as Home Assistant) need `use_x_forwarded_for: true`
-   and `trusted_proxies: [127.0.0.1, ::1]`.
+   and `trusted_proxies: [127.0.0.1, ::1]` (Home Assistant 2026+ stores HTTP settings
+   in `.storage/http` after migration; older releases use `configuration.yaml`).
 2. Open a pull request. The secret-free `Check deployment` workflow verifies the release
    manifest with `carrothole --validate carrothole.json`.
 3. Merge and push a CalVer tag (recommended, for example `2026.12.27` or

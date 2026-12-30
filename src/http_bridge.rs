@@ -35,7 +35,8 @@ const MAX_METHOD_BYTES: usize = 20;
 const MAX_PATH_BYTES: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 100;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
-const MAX_BODY_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type BoxError = Box<dyn Error + Send + Sync>;
 pub(crate) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
@@ -163,7 +164,7 @@ impl Default for HttpLimits {
     fn default() -> Self {
         Self {
             body_bytes: MAX_BODY_BYTES,
-            idle_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -178,6 +179,7 @@ pub enum HttpError {
     RequestTooLarge,
     InvalidHeaders,
     Cancelled(CloseReason),
+    ServiceBusy,
     OriginUnavailable,
     Protocol,
 }
@@ -193,6 +195,7 @@ impl std::fmt::Display for HttpError {
             Self::RequestTooLarge => "HTTP request exceeds limits",
             Self::InvalidHeaders => "HTTP headers are invalid or exceed limits",
             Self::Cancelled(_) => "HTTP forwarding cancelled",
+            Self::ServiceBusy => "HTTP route capacity saturated",
             Self::OriginUnavailable => "HTTP origin unavailable",
             Self::Protocol => "HTTP forwarding protocol error",
         })
@@ -269,6 +272,7 @@ where
             empty_response(StatusCode::BAD_REQUEST)
         }
         Err(HttpError::Cancelled(_)) => empty_response(StatusCode::BAD_GATEWAY),
+        Err(HttpError::ServiceBusy) => service_unavailable_response(),
         Err(HttpError::OriginUnavailable | HttpError::Protocol) => {
             empty_response(StatusCode::BAD_GATEWAY)
         }
@@ -324,8 +328,14 @@ where
     let origin_io = tokio::select! {
         biased;
         reason = cancel.cancelled() => return Err(HttpError::Cancelled(reason)),
-        result = timeout(limits.idle_timeout, connect(route.origin.clone())) => {
-            result.map_err(|_| HttpError::OriginUnavailable)?.map_err(|_| HttpError::OriginUnavailable)?
+        result = timeout(limits.idle_timeout.min(CONNECT_TIMEOUT), connect(route.origin.clone())) => {
+            result.map_err(|_| HttpError::OriginUnavailable)?.map_err(|err| {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    HttpError::ServiceBusy
+                } else {
+                    HttpError::OriginUnavailable
+                }
+            })?
         },
     };
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(
@@ -689,6 +699,14 @@ pub(crate) fn empty_response(status: StatusCode) -> Response<ProxyBody> {
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
+    response
+}
+
+pub(crate) fn service_unavailable_response() -> Response<ProxyBody> {
+    let mut response = empty_response(StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .headers_mut()
+        .insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
 

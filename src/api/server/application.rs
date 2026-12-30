@@ -32,11 +32,26 @@ use tokio::{
 };
 
 const REPLACE_DRAIN_GRACE: Duration = Duration::from_secs(5);
+const STREAM_OPEN_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_OPEN_FALLBACK_POLL: Duration = Duration::from_millis(20);
+const MAX_PENDING_STREAM_OPENS: usize = 256;
 
-#[derive(Default)]
 pub(super) struct Registry {
     routes: Mutex<HashMap<String, Weak<Lease>>>,
     site: OnceLock<Weak<super::Management>>,
+    stream_released: Notify,
+    pending_opens: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            routes: Mutex::new(HashMap::new()),
+            site: OnceLock::new(),
+            stream_released: Notify::new(),
+            pending_opens: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_STREAM_OPENS)),
+        }
+    }
 }
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -112,6 +127,12 @@ impl Lease {
 struct InFlightGuard(Arc<Lease>);
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        self.0
+            .runtime
+            .site()
+            .application
+            .stream_released
+            .notify_one();
         if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.0.drained.notify_waiters();
         }
@@ -567,6 +588,47 @@ impl Registry {
         Some((next, guard))
     }
 
+    async fn open_stream_with_wait(
+        &self,
+        lease: &Arc<Lease>,
+        timeout: Duration,
+    ) -> Result<Box<dyn ReliableStream>, io::Error> {
+        match lease.runtime.open().await {
+            Ok(stream) => return Ok(stream),
+            Err(StreamError::LimitExceeded) => {}
+            Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+        }
+        let _waiter = self
+            .pending_opens
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let deadline = Instant::now() + timeout;
+        let mut cancel = lease.cancel.clone();
+        loop {
+            let mut notified = std::pin::pin!(self.stream_released.notified());
+            notified.as_mut().enable();
+            if cancel.is_cancelled() || !lease.runtime.current(&lease.auth).await {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            match lease.runtime.open().await {
+                Ok(stream) => return Ok(stream),
+                Err(StreamError::LimitExceeded) => {}
+                Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let wake = (Instant::now() + STREAM_OPEN_FALLBACK_POLL).min(deadline);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(io::ErrorKind::PermissionDenied.into()),
+                _ = notified.as_mut() => {},
+                _ = tokio::time::sleep_until(wake) => {},
+            }
+        }
+    }
+
     pub(super) async fn serve(
         &self,
         mut req: http::Request<hyper::body::Incoming>,
@@ -649,11 +711,31 @@ impl Registry {
                         }
                         current = next;
                     }
-                    let mut stream = current
-                        .runtime
-                        .open()
+                    let mut stream = match registry
+                        .open_stream_with_wait(&current, STREAM_OPEN_WAIT_TIMEOUT)
                         .await
-                        .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    {
+                        Ok(stream) => stream,
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            let Some((next, next_guard)) =
+                                registry.successor_candidate(&host_name, &current)
+                            else {
+                                return Err(err);
+                            };
+                            if next.cancel.is_cancelled() || !next.runtime.current(&next.auth).await
+                            {
+                                return Err(io::ErrorKind::PermissionDenied.into());
+                            }
+                            if let Ok(mut slot) = active.lock() {
+                                *slot = (next.clone(), next_guard);
+                            }
+                            current = next;
+                            registry
+                                .open_stream_with_wait(&current, STREAM_OPEN_WAIT_TIMEOUT)
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if current.cancel.is_cancelled()
                         || !current.runtime.current(&current.auth).await
                     {
@@ -669,11 +751,9 @@ impl Registry {
                             *slot = (next.clone(), next_guard);
                         }
                         current = next;
-                        stream = current
-                            .runtime
-                            .open()
-                            .await
-                            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                        stream = registry
+                            .open_stream_with_wait(&current, STREAM_OPEN_WAIT_TIMEOUT)
+                            .await?;
                         if current.cancel.is_cancelled()
                             || !current.runtime.current(&current.auth).await
                         {
@@ -821,6 +901,110 @@ fn retire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quic::StreamBudget;
+
+    struct DummyStream {
+        _permit: crate::quic::StreamPermit,
+        release_notify: Arc<Notify>,
+    }
+
+    impl Drop for DummyStream {
+        fn drop(&mut self) {
+            self.release_notify.notify_one();
+        }
+    }
+
+    impl tokio::io::AsyncRead for DummyStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DummyStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl ReliableStream for DummyStream {
+        fn reset(&mut self, _reason: crate::transport::CloseReason) {}
+    }
+
+    struct MockRuntime {
+        budget: Arc<StreamBudget>,
+        release_notify: Arc<Notify>,
+    }
+
+    impl HttpSessionRuntime for MockRuntime {
+        fn current<'a>(&'a self, _auth: &'a Authorization) -> BoxFuture<'a, bool> {
+            Box::pin(async { true })
+        }
+
+        fn open<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn ReliableStream>, StreamError>> {
+            let budget = self.budget.clone();
+            let release_notify = self.release_notify.clone();
+            Box::pin(async move {
+                let permit = budget.try_acquire().ok_or(StreamError::LimitExceeded)?;
+                Ok(Box::new(DummyStream {
+                    _permit: permit,
+                    release_notify,
+                }) as Box<dyn ReliableStream>)
+            })
+        }
+
+        fn site(&self) -> &Arc<super::super::Management> {
+            unreachable!("site() is unused in open_stream_with_wait unit tests")
+        }
+    }
+
+    fn test_lease(budget: Arc<StreamBudget>) -> (Arc<Lease>, crate::quic::CancelTrigger) {
+        let release_notify = Arc::new(Notify::new());
+        let (trigger, cancel) = cancel_pair();
+        let auth = Authorization {
+            version: 1,
+            request: RequestId::from_bytes([1; 16]),
+            digest: crate::owner::ObjectDigest([0; 32]),
+            enrollment: crate::identity::EnrollmentId([2; 16]),
+            grant: crate::policy::GrantId::from_bytes([3; 16]),
+            policy_revision: 1,
+            public: PublicBinding::Http(
+                crate::policy::Hostname::parse("app.example.test").unwrap(),
+            ),
+            destination: Destination::Http("127.0.0.1:3000".parse().unwrap()),
+            persistent: true,
+            expires_at: 2_000_000_000,
+        };
+        let lease = Arc::new(Lease {
+            gate: Gate {
+                id: [0; 32],
+                state: Mutex::new(None),
+            },
+            runtime: Arc::new(MockRuntime {
+                budget,
+                release_notify,
+            }),
+            auth,
+            cancel,
+            dynamic_http: false,
+            in_flight: AtomicUsize::new(0),
+            drained: Notify::new(),
+        });
+        (lease, trigger)
+    }
 
     #[test]
     fn trusted_http_cannot_inherit_a_viewer_websocket_allowlist() {
@@ -840,6 +1024,96 @@ mod tests {
             viewer_route(name, false, &BTreeSet::new(), true),
             Some(plain_route.with_forward_client_ip(true))
         );
+    }
+
+    #[tokio::test]
+    async fn open_stream_with_wait_queues_burst_until_slots_free() {
+        let registry = Arc::new(Registry::default());
+        let budget = StreamBudget::new(2);
+        let (lease, _trigger) = test_lease(budget);
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let registry = registry.clone();
+            let lease = lease.clone();
+            tasks.spawn(async move {
+                let stream = registry
+                    .open_stream_with_wait(&lease, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                drop(stream);
+                registry.stream_released.notify_one();
+            });
+        }
+        let mut done = 0;
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+            done += 1;
+        }
+        assert_eq!(done, 12);
+    }
+
+    #[tokio::test]
+    async fn open_stream_with_wait_returns_would_block_on_timeout_and_queue_saturation() {
+        let registry = Registry::default();
+        let budget = StreamBudget::new(1);
+        let (lease, _trigger) = test_lease(budget);
+        let held = registry
+            .open_stream_with_wait(&lease, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let err = match registry
+            .open_stream_with_wait(&lease, Duration::from_millis(50))
+            .await
+        {
+            Ok(_) => panic!("expected timeout saturation error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Exhaust all pending waiter slots and verify immediate WouldBlock.
+        let permits: Vec<_> = (0..MAX_PENDING_STREAM_OPENS)
+            .map(|_| registry.pending_opens.clone().try_acquire_owned().unwrap())
+            .collect();
+        let saturated = match registry
+            .open_stream_with_wait(&lease, Duration::from_secs(5))
+            .await
+        {
+            Ok(_) => panic!("expected queue-full saturation error"),
+            Err(err) => err,
+        };
+        assert_eq!(saturated.kind(), io::ErrorKind::WouldBlock);
+        drop(permits);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn open_stream_with_wait_aborts_immediately_on_cancel() {
+        let registry = Arc::new(Registry::default());
+        let budget = StreamBudget::new(1);
+        let (lease, trigger) = test_lease(budget);
+        let held = registry
+            .open_stream_with_wait(&lease, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let reg = registry.clone();
+        let l = lease.clone();
+        let waiter =
+            tokio::spawn(
+                async move { reg.open_stream_with_wait(&l, Duration::from_secs(10)).await },
+            );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        trigger.cancel(crate::transport::CloseReason::Cancelled);
+        let err = match tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Ok(_) => panic!("expected cancellation error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        drop(held);
     }
 }
 

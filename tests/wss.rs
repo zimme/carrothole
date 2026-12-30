@@ -1348,7 +1348,7 @@ fn the_queue_cap_bounds_the_stream_count() {
     // Yamux fixes every stream's initial window at 256 KiB, so the queue cap, not just
     // `max_streams_per_session`, decides how many streams fit. One stream is the control
     // stream and one is headroom.
-    assert_eq!(effective_stream_cap(&Limits::default()), Ok(14));
+    assert_eq!(effective_stream_cap(&Limits::default()), Ok(62));
     for (queued, per_session, expected) in [
         (768 << 10, 128, 1),
         (1 << 20, 128, 2),

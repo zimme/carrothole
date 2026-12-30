@@ -24,7 +24,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-const ROUTE_LIMIT: usize = 16;
+const ROUTE_LIMIT: usize = 64;
 const STAGE_TTL: Duration = Duration::from_secs(5);
 pub(super) const POLICY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const POLICY_FRESHNESS: Duration = Duration::from_secs(1);

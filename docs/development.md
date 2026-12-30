@@ -171,7 +171,7 @@ MIT and/or Apache-2.0 and inside the `deny.toml` allowlist. **WSS review notes:*
 gives every stream a fixed 256 KiB initial window and a connection-wide window ceiling
 (`set_max_connection_receive_window`), which `src/wss/` sets to `max_queued_bytes`. So
 the queue cap, not only `max_streams_per_session`, bounds the stream count:
-`effective_stream_cap(limits)` (default 4 MiB gives 14; one stream is the control stream
+`effective_stream_cap(limits)` (default 16 MiB gives 62; one stream is the control stream
 and one is refusal headroom). `HelloAck` advertises that value for WSS. A yamux
 reset carries no reason and looks like EOF, so streams carry in-band DATA/END/RESET
 frames; a stream that ends without END is a reset. WSS uses its own TLS configuration

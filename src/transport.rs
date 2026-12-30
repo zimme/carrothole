@@ -411,7 +411,7 @@ impl Default for LimitsConfig {
             max_stream_frame_bytes: 64 * 1024,
             max_concurrent_streams: 1024,
             max_streams_per_session: 128,
-            max_queued_bytes: 4 << 20,
+            max_queued_bytes: 16 << 20,
             max_datagram_bytes: 1200,
             max_datagrams_per_second: 1000,
             idle_timeout: Duration::from_secs(60),

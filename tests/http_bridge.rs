@@ -565,3 +565,33 @@ async fn forward_client_ip_forwards_single_ip_and_drops_spoofed_or_list_headers(
     drop(trigger);
     assert!(bridge.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn busy_origin_connector_returns_503_with_retry_after() {
+    let (mut viewer, tunnel) = tokio::io::duplex(16 * 1024);
+    let (trigger, token) = cancel_pair();
+    let bridge = tokio::spawn(bridge_http1(
+        TestStream(tunnel),
+        route(),
+        |_origin| async move { Err::<TestStream, _>(io::Error::from(io::ErrorKind::WouldBlock)) },
+        HttpLimits::default(),
+        token,
+    ));
+    viewer
+        .write_all(b"GET /busy HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), viewer.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(
+        text.starts_with("http/1.1 503 service unavailable\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("retry-after: 1\r\n"), "{text}");
+    drop(trigger);
+    assert!(bridge.await.unwrap().is_ok());
+}

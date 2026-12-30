@@ -58,7 +58,7 @@
 //! it. The initial credit cannot be lowered, so the queue cap also bounds the stream
 //! count: `max_queued_bytes / 256 KiB - 2` streams (one is the control stream, one is
 //! headroom so a peer that races a slot release is refused instead of killing the
-//! connection). At the default 4 MiB cap that is 14 data streams. [`effective_stream_cap`]
+//! connection). At the default 16 MiB cap that is 62 data streams. [`effective_stream_cap`]
 //! is that number combined with `max_streams_per_session`; **A05 must advertise it in
 //! `HelloAck` for WSS** and it is an error to configure less than 768 KiB. Unsent data
 //! is bounded by the peer's windows, one chunk per stream and 32 KiB per WebSocket
