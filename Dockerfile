@@ -4,6 +4,8 @@ COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry mkdir src && touch src/lib.rs && cargo fetch --locked
 COPY src/ src/
 COPY dashboard/ dashboard/
+COPY templates/bunny-deployment/AGENTS.md templates/bunny-deployment/AGENTS.md
+COPY templates/bunny-deployment/.agents/skills/carrothole-setup/SKILL.md templates/bunny-deployment/.agents/skills/carrothole-setup/SKILL.md
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --offline --locked --release --bin carrothole-host --bin carrothole --bin carrothole-controller && \

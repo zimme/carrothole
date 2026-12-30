@@ -10,3 +10,15 @@ third_party/*
 !dashboard/*.js
 !dashboard/*.css
 !dashboard/*.html
+!templates/
+templates/*
+!templates/bunny-deployment/
+templates/bunny-deployment/*
+!templates/bunny-deployment/AGENTS.md
+!templates/bunny-deployment/.agents/
+templates/bunny-deployment/.agents/*
+!templates/bunny-deployment/.agents/skills/
+templates/bunny-deployment/.agents/skills/*
+!templates/bunny-deployment/.agents/skills/carrothole-setup/
+templates/bunny-deployment/.agents/skills/carrothole-setup/*
+!templates/bunny-deployment/.agents/skills/carrothole-setup/SKILL.md
