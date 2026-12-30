@@ -255,7 +255,7 @@ impl HostConfig {
         APPLICATION_LISTEN,
         OWNER_PUBLIC_KEY,
     ];
-    pub const KEYS: [&'static str; 23] = [
+    pub const KEYS: [&'static str; 24] = [
         API_KEY,
         API_KEY_FILE,
         DNS_ZONE_ID,
@@ -279,6 +279,7 @@ impl HostConfig {
         QUIC_EPHEMERAL,
         PUBLIC_HTTP,
         WEBSOCKET_HOSTS,
+        FORWARD_CLIENT_IP,
     ];
 
     pub fn application_enabled(&self) -> bool {

@@ -304,6 +304,88 @@ fn unknown_prefixed_settings_are_rejected_but_foreign_names_are_ignored() {
 }
 
 #[test]
+fn forward_client_ip_is_opt_in_and_strictly_boolean() {
+    let mut env = host_env();
+    assert!(!host(&env).unwrap().forward_client_ip);
+    assert_eq!(
+        reject_unknown([FORWARD_CLIENT_IP], &HostConfig::KEYS),
+        Ok(())
+    );
+    env.insert(FORWARD_CLIENT_IP, "true");
+    assert!(host(&env).unwrap().forward_client_ip);
+    env.insert(FORWARD_CLIENT_IP, "false");
+    assert!(!host(&env).unwrap().forward_client_ip);
+    for bad in ["1", "yes"] {
+        env.insert(FORWARD_CLIENT_IP, bad);
+        assert_eq!(
+            host(&env),
+            Err(ConfigError::Invalid(FORWARD_CLIENT_IP, Invalid::NotBoolean))
+        );
+    }
+}
+
+#[test]
+fn every_defined_carrothole_constant_and_deployer_env_var_is_registered_in_keys() {
+    use std::collections::BTreeSet;
+
+    let host_keys: BTreeSet<&str> = HostConfig::KEYS.iter().copied().collect();
+    assert_eq!(
+        host_keys.len(),
+        HostConfig::KEYS.len(),
+        "HostConfig::KEYS must not contain duplicates"
+    );
+    let connector_keys: BTreeSet<&str> = ConnectorConfig::KEYS.iter().copied().collect();
+    assert!(connector_keys.contains(CONTROL_SOCKET));
+    assert!(connector_keys.contains(STATE_DIR));
+
+    let config_src = include_str!("../src/config.rs");
+    let mut defined = BTreeSet::new();
+    for line in config_src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pub const ")
+            && let Some((_, tail)) = rest.split_once(": &str = \"CARROTHOLE_")
+            && let Some((suffix, _)) = tail.split_once('"')
+        {
+            defined.insert(format!("CARROTHOLE_{suffix}"));
+        }
+    }
+    assert!(
+        defined.contains(FORWARD_CLIENT_IP),
+        "expected parser to find CARROTHOLE_FORWARD_CLIENT_IP"
+    );
+    for name in &defined {
+        if name == CONTROL_SOCKET {
+            continue;
+        }
+        assert!(
+            host_keys.contains(name.as_str()),
+            "missing {name} in HostConfig::KEYS"
+        );
+    }
+
+    let deployer_js = include_str!("../src/deploy/deployer.js");
+    let mut js_keys = BTreeSet::new();
+    for (idx, _) in deployer_js.match_indices("\"CARROTHOLE_") {
+        let rest = &deployer_js[idx + 1..];
+        let len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+            .count();
+        if rest.as_bytes().get(len) == Some(&b'"') {
+            js_keys.insert(rest[..len].to_owned());
+        }
+    }
+    assert!(
+        !js_keys.is_empty(),
+        "expected deployer.js to contain CARROTHOLE_* env vars"
+    );
+    assert_eq!(
+        reject_unknown(js_keys.iter().map(String::as_str), &HostConfig::KEYS),
+        Ok(())
+    );
+}
+
+#[test]
 fn public_http_requires_explicit_opt_in() {
     let mut env = host_env();
     assert!(host(&env).unwrap().application_enabled());

@@ -2183,4 +2183,53 @@ mod tests {
             assert_eq!(pz["IgnoreQueryStrings"], false);
         }
     }
+
+    #[test]
+    fn desired_env_passes_host_config_reject_unknown_and_parsing_for_all_modes() {
+        let worker_key =
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c".to_owned();
+        for mode in [
+            ProvisioningMode::Reviewed,
+            ProvisioningMode::Integrated,
+            ProvisioningMode::Worker,
+        ] {
+            for forward_client_ip in [true, false] {
+                let mut manifest = test_manifest();
+                manifest.application_hostnames = vec!["api.example.com".to_owned()];
+                manifest.websocket_hosts = vec!["api.example.com".to_owned()];
+                manifest.forward_client_ip = forward_client_ip;
+                manifest.provisioning.mode = mode;
+                let (pz_id, zone_id, cdn_domain) = match mode {
+                    ProvisioningMode::Reviewed => (None, None, None),
+                    ProvisioningMode::Integrated => (Some(201), Some(101), Some("app.b-cdn.net")),
+                    ProvisioningMode::Worker => {
+                        manifest.provisioning.provision_public_key = Some(worker_key.clone());
+                        manifest.provisioning.worker_dns_zone_domain =
+                            Some("apps.example.com".to_owned());
+                        (None, None, None)
+                    }
+                };
+                let env_map: std::collections::HashMap<String, String> =
+                    desired_env(&manifest, pz_id, zone_id, cdn_domain)
+                        .into_iter()
+                        .map(|entry| {
+                            (
+                                entry["name"].as_str().unwrap().to_owned(),
+                                entry["value"].as_str().unwrap().to_owned(),
+                            )
+                        })
+                        .collect();
+                assert_eq!(
+                    crate::config::reject_unknown(
+                        env_map.keys().map(String::as_str),
+                        &crate::config::HostConfig::KEYS,
+                    ),
+                    Ok(())
+                );
+                let cfg = crate::config::HostConfig::from_lookup(|k| env_map.get(k).cloned())
+                    .unwrap_or_else(|e| panic!("mode={mode:?} forward={forward_client_ip}: {e}"));
+                assert_eq!(cfg.forward_client_ip, forward_client_ip);
+            }
+        }
+    }
 }
