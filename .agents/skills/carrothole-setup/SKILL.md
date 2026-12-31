@@ -63,7 +63,7 @@ Once live verification passes, guide the user to:
 2. Register their first owner passkey at `https://carrothole.<domain>` using `carrothole owner-passkey` in a private terminal.
 3. Pair a device with `carrothole login <domain>`, approve it in the dashboard, start `carrothole connector`, and expose a service (for example `carrothole http 3000`).
 
-For Day-1+ updates in the deployment repo, recommend CalVer tags (`YYYY.MM.DD` or `YYYY.MM.DD.N`; SemVer tags also work) while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`. See [workflow.md](references/workflow.md) for detailed Day-1+, dashboard-fallback, and rollback procedures.
+For Day-1+ updates in the deployment repo, recommend CalVer tags (`YYYY.MM.N`, for example `2026.12.1`, `2026.12.2`; SemVer tags also work) while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`. See [workflow.md](references/workflow.md) for detailed Day-1+, dashboard-fallback, and rollback procedures.
 
 ## WebSocket hosts and GitOps pruning
 

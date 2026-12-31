@@ -78,8 +78,8 @@ the hostname.
    in `.storage/http` after migration; older releases use `configuration.yaml`).
 2. Open a pull request. The secret-free `Check deployment` workflow verifies the release
    manifest with `carrothole --validate carrothole.json`.
-3. Merge and push a CalVer tag (recommended, for example `2026.12.27` or
-   `2026.12.27.1`; SemVer tags are also accepted) or publish a matching GitHub
+3. Merge and push a CalVer tag (recommended, for example `2026.12.1` or
+   `2026.12.2`; SemVer tags are also accepted) or publish a matching GitHub
    Release. Bunny's Edge Script verifies the webhook HMAC and isolate-local delivery ID,
    fetches `carrothole.json` at the tag's immutable commit SHA (`payload.after` on tag
    pushes, or the resolved release tag commit SHA), validates every invariant, converges
