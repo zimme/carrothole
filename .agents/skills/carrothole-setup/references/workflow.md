@@ -73,8 +73,7 @@ Never run `bunny config show`, `bunny storage zones credentials`, or raw secret-
 pipes inside an agent shell.
 
 For Day-1+ updates, edit `carrothole.json`, verify `Check deployment` passes on a PR,
-then push a CalVer tag (recommended, for example `2026.12.1` or `2026.12.2`;
-SemVer tags and matching GitHub Releases are also accepted) so the pull-based Bunny
+then push a CalVer tag (`YYYY.MM.N`, for example `2026.12.1` or `2026.12.2`, or publish a matching GitHub Release) so the pull-based Bunny
 Edge Script converges the pinned resources. Set optional `gitops.tag_prefix` only for
 custom multi-environment prefixes. To run the same reconciler manually,
 use `carrothole --deploy carrothole.json --plan --bunny-profile <profile>` followed by

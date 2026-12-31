@@ -4,7 +4,7 @@
 //
 // Plain environment variables:
 //   CARROTHOLE_REPO        (owner/repo)
-//   CARROTHOLE_TAG_PREFIX  (optional custom prefix; defaults to CalVer or SemVer tags)
+//   CARROTHOLE_TAG_PREFIX  (optional custom prefix; defaults to YYYY.MM.N CalVer tags)
 //   CARROTHOLE_APP_ID      (Magic Containers app ID)
 //   CARROTHOLE_MGMT_PZ_ID  (management Pull Zone ID)
 //   CARROTHOLE_APP_PZ_ID   (application Pull Zone ID)
@@ -319,13 +319,10 @@ export async function verifySignature(rawBody, signatureHeader, secret) {
   return constantTimeEqual(hex, presented.toLowerCase());
 }
 
-const SEMVER_TAG =
-  /^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const CALVER_TAG =
-  /^v?20[0-9]{2}[.-](?:0?[1-9]|1[0-2])(?:[.-](?:0?[1-9]|[12][0-9]|3[01]))?(?:[.-][0-9A-Za-z-]+)?$/;
+const CALVER_TAG = /^20[0-9]{2}\.(?:0[1-9]|1[0-2])\.[1-9][0-9]*$/;
 
 export function isVersionTag(tag) {
-  return typeof tag === "string" && (SEMVER_TAG.test(tag) || CALVER_TAG.test(tag));
+  return typeof tag === "string" && CALVER_TAG.test(tag);
 }
 
 function extractDeployTag(event, payload, tagPrefix) {

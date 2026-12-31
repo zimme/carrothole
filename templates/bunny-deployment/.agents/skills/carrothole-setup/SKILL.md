@@ -56,9 +56,9 @@ Once live verification passes, give the user concise step-by-step instructions f
    - Start `carrothole connector` and expose a local service (for example
      `carrothole http 3000`).
 
-For Day-1+ config changes and upgrades in the deployment repo, recommend CalVer tags
-(`YYYY.MM.N`, for example `2026.12.1`, `2026.12.2`; SemVer tags are also accepted)
-while `carrothole.json` pins Carrothole's SemVer `version` and `image_digest`.
+For Day-1+ config changes and upgrades in the deployment repo, use CalVer tags
+(`YYYY.MM.N`, for example `2026.12.1`, `2026.12.2`) while `carrothole.json` pins
+Carrothole's ComVer `version` and `image_digest`.
 
 ## Device grants and persistent services
 

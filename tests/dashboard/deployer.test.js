@@ -139,7 +139,7 @@ test('webhook ignores non-matching tags and rejects wrong repo', async () => {
 
   // Optional custom prefix still filters strictly when configured.
   const customIgnored = JSON.stringify({
-    ref: 'refs/tags/1.0.0',
+    ref: 'refs/tags/2026.12.1',
     after: COMMIT_SHA,
     repository: { full_name: 'zimme/example-deploy' },
   });
@@ -158,10 +158,10 @@ test('webhook ignores non-matching tags and rejects wrong repo', async () => {
   assert.equal(res3.status, 200);
   assert.deepEqual(await res3.json(), { ok: true, ignored: true });
 
-  for (const tag of ['1.0.0', 'v1.2.3-rc.1', '1.0.0+1', '2026.12.1', '2026.12.42', '2026.12.26', '2026.12.27.1', '2026-12-26.1']) {
+  for (const tag of ['2026.01.1', '2026.12.1', '2026.12.26', '2026.12.42']) {
     assert.equal(isVersionTag(tag), true, tag);
   }
-  for (const tag of ['wip', 'backup-old', 'deploy-2026-12-26', '2026.13.01']) {
+  for (const tag of ['wip', 'backup-old', 'deploy-2026-12-26', '1.0.0', 'v1.2.3-rc.1', '1.0.0+1', 'v2026.12.1', '2026.1.1', '2026.12.0', '2026.12.27.1', '2026-12-26.1', '2026.13.1']) {
     assert.equal(isVersionTag(tag), false, tag);
   }
 });
@@ -401,7 +401,7 @@ test('immutable SHA validation and release tag commit resolution work', async ()
   const seenUrls = [];
   const fakeFetch = async (url, init = {}) => {
     seenUrls.push(url);
-    if (url === 'https://api.github.com/repos/zimme/example-deploy/git/ref/tags/1.0.0') {
+    if (url === 'https://api.github.com/repos/zimme/example-deploy/git/ref/tags/2026.12.1') {
       return new Response(JSON.stringify({ object: { type: 'tag', sha: tagObjectSha } }), { status: 200 });
     }
     if (url === `https://api.github.com/repos/zimme/example-deploy/git/tags/${tagObjectSha}`) {
@@ -426,7 +426,7 @@ test('immutable SHA validation and release tag commit resolution work', async ()
   };
   const relBody = JSON.stringify({
     action: 'published',
-    release: { tag_name: '1.0.0', target_commitish: 'main' },
+    release: { tag_name: '2026.12.1', target_commitish: 'main' },
     repository: { full_name: 'zimme/example-deploy' },
   });
   const relRes = await handleRequest(
@@ -998,7 +998,7 @@ test('outbound fetch calls set redirect: error and loadFreeCertificate uses 4s t
     const resolvedCommitSha = 'e'.repeat(40);
     const fakeFetch = async (url, init = {}) => {
       calls.push({ url, method: init.method ?? 'GET', redirect: init.redirect, signal: init.signal });
-      if (url === 'https://api.github.com/repos/zimme/example-deploy/git/ref/tags/1.0.0') {
+      if (url === 'https://api.github.com/repos/zimme/example-deploy/git/ref/tags/2026.12.1') {
         return new Response(JSON.stringify({ object: { type: 'tag', sha: tagObjectSha } }), { status: 200 });
       }
       if (url === `https://api.github.com/repos/zimme/example-deploy/git/tags/${tagObjectSha}`) {
@@ -1024,7 +1024,7 @@ test('outbound fetch calls set redirect: error and loadFreeCertificate uses 4s t
 
     const body = JSON.stringify({
       action: 'published',
-      release: { tag_name: '1.0.0', target_commitish: 'main' },
+      release: { tag_name: '2026.12.1', target_commitish: 'main' },
       repository: { full_name: 'zimme/example-deploy' },
     });
     const res = await handleRequest(
