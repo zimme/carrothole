@@ -691,7 +691,7 @@ pub async fn run(config: HostConfig) -> io::Result<()> {
             .as_ref()
             .map(|c| c.tcp.clone())
             .unwrap_or_default(),
-        route_jobs: Arc::new(tokio::sync::Semaphore::new(32)),
+        route_jobs: Arc::new(tokio::sync::Semaphore::new(256)),
         zone: domain,
         owner: Arc::new(owner),
         readers: tokio::sync::Semaphore::new(32),

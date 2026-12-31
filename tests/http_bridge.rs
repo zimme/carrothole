@@ -111,7 +111,7 @@ async fn streams_sse_and_preserves_application_headers_while_stripping_spoofing(
     let forwarded = origin.await.unwrap().to_ascii_lowercase();
     let response = String::from_utf8_lossy(&response).to_ascii_lowercase();
 
-    assert!(forwarded.contains("host: 127.0.0.1:8080"));
+    assert!(forwarded.contains("host: api.example.test\r\n"));
     assert!(forwarded.contains("authorization: bearer app"));
     assert!(forwarded.contains("cookie: sid=app"));
     assert!(forwarded.contains("x-forwarded-host: api.example.test"));

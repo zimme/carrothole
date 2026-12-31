@@ -597,16 +597,17 @@ fn sanitize_request_headers(
     for name in remove {
         headers.remove(name);
     }
-    let default_port = match origin.scheme {
-        OriginScheme::Http => 80,
-        OriginScheme::Https => 443,
-    };
-    let host = if origin.host.contains(':') {
-        format!("[{}]:{}", origin.host, origin.port)
-    } else if origin.port == default_port {
-        origin.host.clone()
-    } else {
-        format!("{}:{}", origin.host, origin.port)
+    let host = match origin.scheme {
+        OriginScheme::Http => public_host.to_owned(),
+        OriginScheme::Https => {
+            if origin.host.contains(':') {
+                format!("[{}]:{}", origin.host, origin.port)
+            } else if origin.port == 443 {
+                origin.host.clone()
+            } else {
+                format!("{}:{}", origin.host, origin.port)
+            }
+        }
     };
     headers.insert(
         HOST,
@@ -972,5 +973,58 @@ mod tests {
         sanitize_request_headers(&mut dup, "ha.example.test", &origin, true).unwrap();
         assert!(!dup.contains_key("x-forwarded-for"));
         assert!(!dup.contains_key("x-real-ip"));
+    }
+
+    #[test]
+    fn sanitize_request_headers_preserves_public_host_for_http_origins_only() {
+        let http_origin = Origin {
+            scheme: OriginScheme::Http,
+            host: "127.0.0.1".into(),
+            port: 2283,
+        };
+        let mut http_headers = HeaderMap::new();
+        sanitize_request_headers(
+            &mut http_headers,
+            "photos.example.test",
+            &http_origin,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            http_headers.get(HOST).and_then(|v| v.to_str().ok()),
+            Some("photos.example.test")
+        );
+        assert_eq!(
+            http_headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok()),
+            Some("photos.example.test")
+        );
+
+        for (port, expected) in [(443, "origin.internal"), (8443, "origin.internal:8443")] {
+            let https_origin = Origin {
+                scheme: OriginScheme::Https,
+                host: "origin.internal".into(),
+                port,
+            };
+            let mut https_headers = HeaderMap::new();
+            sanitize_request_headers(
+                &mut https_headers,
+                "photos.example.test",
+                &https_origin,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                https_headers.get(HOST).and_then(|v| v.to_str().ok()),
+                Some(expected)
+            );
+            assert_eq!(
+                https_headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok()),
+                Some("photos.example.test")
+            );
+        }
     }
 }

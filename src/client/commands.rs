@@ -507,6 +507,35 @@ impl LocalRoutes {
         self.numbers.remove(id)
     }
 
+    fn forget_route(&mut self, id: &RequestId) -> bool {
+        self.numbers.remove(id);
+        self.routes.remove(id).is_some_and(|route| route.persistent)
+    }
+
+    fn prune_superseded_binding(
+        &mut self,
+        active_id: RequestId,
+        binding: &str,
+        registry: &super::relay::Registry,
+    ) -> bool {
+        let stale: Vec<RequestId> = self
+            .routes
+            .iter()
+            .filter_map(|(&id, route)| {
+                (id != active_id
+                    && route.binding == binding
+                    && !route.resume
+                    && !registry.is_active(&id))
+                .then_some(id)
+            })
+            .collect();
+        let mut removed_persistent = false;
+        for id in stale {
+            removed_persistent |= self.forget_route(&id);
+        }
+        removed_persistent
+    }
+
     fn prune(&mut self, registry: &super::relay::Registry) {
         let now = Instant::now();
         self.routes.retain(|_, route| route.until > now);
@@ -838,7 +867,9 @@ async fn restore(
                     let _ = attach(session, registry, id, route).await;
                 }
                 Decision::Expired | Decision::Revoked | Decision::Denied | Decision::Released => {
-                    route.resume = false;
+                    if routes.forget_route(&id) {
+                        let _ = routes.save();
+                    }
                 }
                 Decision::Approved | Decision::Awaiting => {}
             }
@@ -1046,7 +1077,8 @@ async fn relay_call(
                     let persistent = route.persistent;
                     route.resume = persistent;
                     let number = routes.assign_number(id);
-                    if persistent && routes.save().is_err() {
+                    let pruned_persistent = routes.prune_superseded_binding(id, binding, registry);
+                    if (persistent || pruned_persistent) && routes.save().is_err() {
                         registry.forget(&id);
                         routes.routes.remove(&id);
                         routes.forget_number(&id);
@@ -1073,6 +1105,13 @@ async fn relay_call(
                 }
             } else if route.persistent || status != Decision::Awaiting {
                 let number = routes.number_of(&id);
+                if matches!(
+                    status,
+                    Decision::Expired | Decision::Revoked | Decision::Denied | Decision::Released
+                ) && routes.forget_route(&id)
+                {
+                    let _ = routes.save();
+                }
                 let _ = call.reply.send(IpcReply::Wire { reply, number });
                 return;
             }
@@ -2039,5 +2078,79 @@ mod tests {
         let mut oversized = br#"{"command":"ReleaseV1","request":"x"}"#.to_vec();
         oversized.resize(4097, b' ');
         assert!(read::<_, Command>(&mut oversized.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn prune_superseded_binding_and_forget_route_remove_only_stale_entries() {
+        let registry = super::super::relay::Registry::default();
+        let mut routes = LocalRoutes::default();
+        let make_cmd = |name: &str, op: u8| Command::HttpV1 {
+            private_ip: None,
+            operation: OperationId::from_bytes([op; 16]).to_string(),
+            local: Port::new(2283).unwrap(),
+            name: Some(name.to_owned()),
+            expected_zone: None,
+            persistent: true,
+        };
+        let mgmt = "https://carrothole.example.test";
+        let stale_id = RequestId::from_bytes([1; 16]);
+        let active_id = RequestId::from_bytes([2; 16]);
+        let other_id = RequestId::from_bytes([3; 16]);
+        let resuming_id = RequestId::from_bytes([4; 16]);
+
+        let stale = LocalRoute::new(
+            &make_cmd("photos", 1),
+            &stale_id.to_string(),
+            "https://photos.example.test",
+            mgmt,
+        )
+        .unwrap();
+        let mut active = LocalRoute::new(
+            &make_cmd("photos", 2),
+            &active_id.to_string(),
+            "https://photos.example.test",
+            mgmt,
+        )
+        .unwrap();
+        active.resume = true;
+        let other = LocalRoute::new(
+            &make_cmd("ha", 3),
+            &other_id.to_string(),
+            "https://ha.example.test",
+            mgmt,
+        )
+        .unwrap();
+        let mut resuming = LocalRoute::new(
+            &make_cmd("photos", 4),
+            &resuming_id.to_string(),
+            "https://photos.example.test",
+            mgmt,
+        )
+        .unwrap();
+        resuming.resume = true;
+
+        routes.routes.insert(stale_id, stale);
+        routes.assign_number(stale_id);
+        routes.routes.insert(active_id, active);
+        routes.assign_number(active_id);
+        routes.routes.insert(other_id, other);
+        routes.assign_number(other_id);
+        routes.routes.insert(resuming_id, resuming);
+        routes.assign_number(resuming_id);
+
+        assert!(routes.prune_superseded_binding(
+            active_id,
+            "https://photos.example.test",
+            &registry
+        ));
+        assert!(!routes.routes.contains_key(&stale_id));
+        assert!(routes.number_of(&stale_id).is_none());
+        assert!(routes.routes.contains_key(&active_id));
+        assert!(routes.routes.contains_key(&other_id));
+        assert!(routes.routes.contains_key(&resuming_id));
+
+        assert!(routes.forget_route(&other_id));
+        assert!(!routes.routes.contains_key(&other_id));
+        assert!(routes.number_of(&other_id).is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! Exact-host application routing. The session task owns each lease.
 use super::listener::{
-    POLICY_CHECK_INTERVAL, PolicyWatch, Routes, Runtime, lease_seconds, matches_attachment,
+    DispatchState, POLICY_CHECK_INTERVAL, PolicyWatch, Routes, Runtime, lease_seconds,
+    matches_attachment,
 };
 use crate::client::commands::Publication;
 use crate::{
@@ -56,14 +57,17 @@ impl Default for Registry {
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait HttpSessionRuntime: Send + Sync {
-    fn current<'a>(&'a self, auth: &'a Authorization) -> BoxFuture<'a, bool>;
+    fn dispatch_state<'a>(&'a self, auth: &'a Authorization) -> BoxFuture<'a, DispatchState>;
     fn open<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn ReliableStream>, StreamError>>;
     fn site(&self) -> &Arc<super::Management>;
+    fn notify_stream_released(&self) {
+        self.site().application.stream_released.notify_one();
+    }
 }
 
 impl<S: ReliableSession + 'static> HttpSessionRuntime for Runtime<S> {
-    fn current<'a>(&'a self, auth: &'a Authorization) -> BoxFuture<'a, bool> {
-        Box::pin(Runtime::current(self, auth))
+    fn dispatch_state<'a>(&'a self, auth: &'a Authorization) -> BoxFuture<'a, DispatchState> {
+        Box::pin(Runtime::dispatch_state(self, auth))
     }
 
     fn open<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn ReliableStream>, StreamError>> {
@@ -127,12 +131,7 @@ impl Lease {
 struct InFlightGuard(Arc<Lease>);
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0
-            .runtime
-            .site()
-            .application
-            .stream_released
-            .notify_one();
+        self.0.runtime.notify_stream_released();
         if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.0.drained.notify_waiters();
         }
@@ -513,6 +512,12 @@ fn viewer_route(
     )
 }
 
+enum ResolveOutcome {
+    Ready(Arc<Lease>, HttpRoute, InFlightGuard),
+    Busy,
+    NotFound,
+}
+
 impl Registry {
     pub(super) fn publication(&self, name: &str) -> Option<Publication> {
         let lease = self
@@ -554,12 +559,21 @@ impl Registry {
         name: &str,
         websocket_hosts: &BTreeSet<String>,
         forward_client_ip: bool,
-    ) -> Option<(Arc<Lease>, HttpRoute, InFlightGuard)> {
+    ) -> ResolveOutcome {
         for _ in 0..3 {
-            let (lease, route, guard) =
-                self.current_entry(name, websocket_hosts, forward_client_ip)?;
-            if !lease.cancel.is_cancelled() && lease.runtime.current(&lease.auth).await {
-                return Some((lease, route, guard));
+            let Some((lease, route, guard)) =
+                self.current_entry(name, websocket_hosts, forward_client_ip)
+            else {
+                return ResolveOutcome::NotFound;
+            };
+            if !lease.cancel.is_cancelled() {
+                match lease.runtime.dispatch_state(&lease.auth).await {
+                    DispatchState::Current => {
+                        return ResolveOutcome::Ready(lease, route, guard);
+                    }
+                    DispatchState::Busy => return ResolveOutcome::Busy,
+                    DispatchState::Denied => {}
+                }
             }
             drop(guard);
             let replaced = self
@@ -569,10 +583,10 @@ impl Registry {
                 .and_then(|map| map.get(name)?.upgrade())
                 .is_some_and(|next| !Arc::ptr_eq(&next, &lease));
             if !replaced {
-                return None;
+                return ResolveOutcome::NotFound;
             }
         }
-        None
+        ResolveOutcome::NotFound
     }
 
     fn successor_candidate(
@@ -608,13 +622,17 @@ impl Registry {
         loop {
             let mut notified = std::pin::pin!(self.stream_released.notified());
             notified.as_mut().enable();
-            if cancel.is_cancelled() || !lease.runtime.current(&lease.auth).await {
+            if cancel.is_cancelled() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            match lease.runtime.open().await {
-                Ok(stream) => return Ok(stream),
-                Err(StreamError::LimitExceeded) => {}
-                Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            match lease.runtime.dispatch_state(&lease.auth).await {
+                DispatchState::Current => match lease.runtime.open().await {
+                    Ok(stream) => return Ok(stream),
+                    Err(StreamError::LimitExceeded) => {}
+                    Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                },
+                DispatchState::Busy => {}
+                DispatchState::Denied => return Err(io::ErrorKind::PermissionDenied.into()),
             }
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -656,21 +674,37 @@ impl Registry {
             }
             return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
         };
-        let Some((lease, route, guard)) = self
+        let (lease, route, guard) = match self
             .resolve_live(&name, websocket_hosts, forward_client_ip)
             .await
-        else {
-            if let Some(site) = fallback_site {
-                let ttfb_us = started.elapsed().as_micros() as u64;
-                site.metrics.record_http_response(
-                    None,
-                    404,
-                    ttfb_us,
-                    0,
-                    super::metrics::unix_now(),
-                );
+        {
+            ResolveOutcome::Ready(lease, route, guard) => (lease, route, guard),
+            ResolveOutcome::Busy => {
+                if let Some(site) = fallback_site {
+                    let ttfb_us = started.elapsed().as_micros() as u64;
+                    site.metrics.record_http_response(
+                        None,
+                        503,
+                        ttfb_us,
+                        0,
+                        super::metrics::unix_now(),
+                    );
+                }
+                return http_bridge::service_unavailable_response();
             }
-            return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
+            ResolveOutcome::NotFound => {
+                if let Some(site) = fallback_site {
+                    let ttfb_us = started.elapsed().as_micros() as u64;
+                    site.metrics.record_http_response(
+                        None,
+                        404,
+                        ttfb_us,
+                        0,
+                        super::metrics::unix_now(),
+                    );
+                }
+                return http_bridge::empty_response(http::StatusCode::NOT_FOUND);
+            }
         };
         let site = lease.runtime.site().clone();
         let target = (*lease.auth.request(), *lease.auth.enrollment());
@@ -690,26 +724,44 @@ impl Registry {
                 let active = for_stream.clone();
                 let host_name = host_name.clone();
                 async move {
+                    let check_state = |lease: &Arc<Lease>| {
+                        let lease = lease.clone();
+                        async move {
+                            if lease.cancel.is_cancelled() {
+                                DispatchState::Denied
+                            } else {
+                                lease.runtime.dispatch_state(&lease.auth).await
+                            }
+                        }
+                    };
                     let mut current = active
                         .lock()
                         .map_err(|_| io::ErrorKind::PermissionDenied)?
                         .0
                         .clone();
-                    if current.cancel.is_cancelled()
-                        || !current.runtime.current(&current.auth).await
-                    {
-                        let Some((next, next_guard)) =
-                            registry.successor_candidate(&host_name, &current)
-                        else {
-                            return Err(io::ErrorKind::PermissionDenied.into());
-                        };
-                        if next.cancel.is_cancelled() || !next.runtime.current(&next.auth).await {
-                            return Err(io::ErrorKind::PermissionDenied.into());
+                    match check_state(&current).await {
+                        DispatchState::Current => {}
+                        DispatchState::Busy => return Err(io::ErrorKind::WouldBlock.into()),
+                        DispatchState::Denied => {
+                            let Some((next, next_guard)) =
+                                registry.successor_candidate(&host_name, &current)
+                            else {
+                                return Err(io::ErrorKind::PermissionDenied.into());
+                            };
+                            match check_state(&next).await {
+                                DispatchState::Current => {}
+                                DispatchState::Busy => {
+                                    return Err(io::ErrorKind::WouldBlock.into());
+                                }
+                                DispatchState::Denied => {
+                                    return Err(io::ErrorKind::PermissionDenied.into());
+                                }
+                            }
+                            if let Ok(mut slot) = active.lock() {
+                                *slot = (next.clone(), next_guard);
+                            }
+                            current = next;
                         }
-                        if let Ok(mut slot) = active.lock() {
-                            *slot = (next.clone(), next_guard);
-                        }
-                        current = next;
                     }
                     let mut stream = match registry
                         .open_stream_with_wait(&current, STREAM_OPEN_WAIT_TIMEOUT)
@@ -722,9 +774,14 @@ impl Registry {
                             else {
                                 return Err(err);
                             };
-                            if next.cancel.is_cancelled() || !next.runtime.current(&next.auth).await
-                            {
-                                return Err(io::ErrorKind::PermissionDenied.into());
+                            match check_state(&next).await {
+                                DispatchState::Current => {}
+                                DispatchState::Busy => {
+                                    return Err(io::ErrorKind::WouldBlock.into());
+                                }
+                                DispatchState::Denied => {
+                                    return Err(io::ErrorKind::PermissionDenied.into());
+                                }
                             }
                             if let Ok(mut slot) = active.lock() {
                                 *slot = (next.clone(), next_guard);
@@ -736,28 +793,40 @@ impl Registry {
                         }
                         Err(err) => return Err(err),
                     };
-                    if current.cancel.is_cancelled()
-                        || !current.runtime.current(&current.auth).await
-                    {
-                        let Some((next, next_guard)) =
-                            registry.successor_candidate(&host_name, &current)
-                        else {
-                            return Err(io::ErrorKind::PermissionDenied.into());
-                        };
-                        if next.cancel.is_cancelled() || !next.runtime.current(&next.auth).await {
-                            return Err(io::ErrorKind::PermissionDenied.into());
-                        }
-                        if let Ok(mut slot) = active.lock() {
-                            *slot = (next.clone(), next_guard);
-                        }
-                        current = next;
-                        stream = registry
-                            .open_stream_with_wait(&current, STREAM_OPEN_WAIT_TIMEOUT)
-                            .await?;
-                        if current.cancel.is_cancelled()
-                            || !current.runtime.current(&current.auth).await
-                        {
-                            return Err(io::ErrorKind::PermissionDenied.into());
+                    match check_state(&current).await {
+                        DispatchState::Current => {}
+                        DispatchState::Busy => return Err(io::ErrorKind::WouldBlock.into()),
+                        DispatchState::Denied => {
+                            let Some((next, next_guard)) =
+                                registry.successor_candidate(&host_name, &current)
+                            else {
+                                return Err(io::ErrorKind::PermissionDenied.into());
+                            };
+                            match check_state(&next).await {
+                                DispatchState::Current => {}
+                                DispatchState::Busy => {
+                                    return Err(io::ErrorKind::WouldBlock.into());
+                                }
+                                DispatchState::Denied => {
+                                    return Err(io::ErrorKind::PermissionDenied.into());
+                                }
+                            }
+                            if let Ok(mut slot) = active.lock() {
+                                *slot = (next.clone(), next_guard);
+                            }
+                            current = next;
+                            stream = registry
+                                .open_stream_with_wait(&current, STREAM_OPEN_WAIT_TIMEOUT)
+                                .await?;
+                            match check_state(&current).await {
+                                DispatchState::Current => {}
+                                DispatchState::Busy => {
+                                    return Err(io::ErrorKind::WouldBlock.into());
+                                }
+                                DispatchState::Denied => {
+                                    return Err(io::ErrorKind::PermissionDenied.into());
+                                }
+                            }
                         }
                     }
                     let mut bytes = [0; 22];
@@ -785,7 +854,8 @@ impl Registry {
         if response.status() == http::StatusCode::BAD_GATEWAY {
             let lost = match final_lease {
                 Some(ref lease) => {
-                    lease.cancel.is_cancelled() || !lease.runtime.current(&lease.auth).await
+                    lease.cancel.is_cancelled()
+                        || lease.runtime.dispatch_state(&lease.auth).await == DispatchState::Denied
                 }
                 None => true,
             };
@@ -947,11 +1017,13 @@ mod tests {
     struct MockRuntime {
         budget: Arc<StreamBudget>,
         release_notify: Arc<Notify>,
+        state: DispatchState,
     }
 
     impl HttpSessionRuntime for MockRuntime {
-        fn current<'a>(&'a self, _auth: &'a Authorization) -> BoxFuture<'a, bool> {
-            Box::pin(async { true })
+        fn dispatch_state<'a>(&'a self, _auth: &'a Authorization) -> BoxFuture<'a, DispatchState> {
+            let state = self.state;
+            Box::pin(async move { state })
         }
 
         fn open<'a>(&'a self) -> BoxFuture<'a, Result<Box<dyn ReliableStream>, StreamError>> {
@@ -967,11 +1039,16 @@ mod tests {
         }
 
         fn site(&self) -> &Arc<super::super::Management> {
-            unreachable!("site() is unused in open_stream_with_wait unit tests")
+            unreachable!("site() is unused in unit tests")
         }
+
+        fn notify_stream_released(&self) {}
     }
 
-    fn test_lease(budget: Arc<StreamBudget>) -> (Arc<Lease>, crate::quic::CancelTrigger) {
+    fn test_lease_with_state(
+        budget: Arc<StreamBudget>,
+        state: DispatchState,
+    ) -> (Arc<Lease>, crate::quic::CancelTrigger) {
         let release_notify = Arc::new(Notify::new());
         let (trigger, cancel) = cancel_pair();
         let auth = Authorization {
@@ -996,6 +1073,7 @@ mod tests {
             runtime: Arc::new(MockRuntime {
                 budget,
                 release_notify,
+                state,
             }),
             auth,
             cancel,
@@ -1004,6 +1082,10 @@ mod tests {
             drained: Notify::new(),
         });
         (lease, trigger)
+    }
+
+    fn test_lease(budget: Arc<StreamBudget>) -> (Arc<Lease>, crate::quic::CancelTrigger) {
+        test_lease_with_state(budget, DispatchState::Current)
     }
 
     #[test]
@@ -1114,6 +1196,53 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn busy_dispatch_state_returns_busy_and_would_block_not_not_found() {
+        let registry = Registry::default();
+        let (lease, _trigger) = test_lease_with_state(StreamBudget::new(1), DispatchState::Busy);
+        registry
+            .routes
+            .lock()
+            .unwrap()
+            .insert("app.example.test".to_owned(), Arc::downgrade(&lease));
+        assert!(matches!(
+            registry
+                .resolve_live("app.example.test", &BTreeSet::new(), false)
+                .await,
+            ResolveOutcome::Busy
+        ));
+
+        let (busy_open_lease, _trigger2) =
+            test_lease_with_state(StreamBudget::new(1), DispatchState::Current);
+        let held = busy_open_lease.runtime.open().await.unwrap();
+        let busy_wait_lease = Arc::new(Lease {
+            gate: Gate {
+                id: [0; 32],
+                state: Mutex::new(None),
+            },
+            runtime: Arc::new(MockRuntime {
+                budget: StreamBudget::new(1),
+                release_notify: Arc::new(Notify::new()),
+                state: DispatchState::Busy,
+            }),
+            auth: busy_open_lease.auth.clone(),
+            cancel: busy_open_lease.cancel.clone(),
+            dynamic_http: false,
+            in_flight: AtomicUsize::new(0),
+            drained: Notify::new(),
+        });
+        let held_inner = busy_wait_lease.runtime.open().await.unwrap();
+        let err = match registry
+            .open_stream_with_wait(&busy_wait_lease, Duration::from_millis(50))
+            .await
+        {
+            Ok(_) => panic!("expected WouldBlock while dispatch_state stays Busy"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop((held, held_inner));
     }
 }
 

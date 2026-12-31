@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, TryAcquireError, watch},
+    sync::{OwnedSemaphorePermit, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, timeout},
 };
@@ -28,7 +28,7 @@ const ROUTE_LIMIT: usize = 64;
 const STAGE_TTL: Duration = Duration::from_secs(5);
 pub(super) const POLICY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const POLICY_FRESHNESS: Duration = Duration::from_secs(1);
-const DISPATCH_CHECK_TIMEOUT: Duration = Duration::from_millis(250);
+const DISPATCH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DispatchState {
@@ -431,16 +431,26 @@ impl<S: ReliableSession + 'static> Runtime<S> {
         if !self.handle.is_current() {
             return Denied;
         }
-        let capacity = match self.site.route_jobs.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => return Busy,
-            Err(TryAcquireError::Closed) => return Denied,
+        let deadline = Instant::now() + DISPATCH_CHECK_TIMEOUT;
+        let capacity = match timeout(
+            DISPATCH_CHECK_TIMEOUT,
+            self.site.route_jobs.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Denied,
+            Err(_) => return Busy,
         };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Busy;
+        }
         let auth = auth.clone();
         let check = self.check_with_permit(capacity, move |store, handle, now| {
             store.dispatch_authorization(&auth, handle, now).ok()
         });
-        let result = timeout(DISPATCH_CHECK_TIMEOUT, check).await;
+        let result = timeout(remaining, check).await;
         if !self.handle.is_current() {
             return Denied;
         }
