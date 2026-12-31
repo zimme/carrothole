@@ -152,7 +152,7 @@ export type GrantSpec = {
   expiresAt: number;
 };
 
-export type TrustedHttp = {zone:string; maxLifetimeSeconds:number; expiresAt:number; quota:number};
+export type TrustedHttp = {zone:string; persistent?:boolean; maxLifetimeSeconds:number; expiresAt:number; quota:number};
 export type GrantTerms = Omit<GrantSpec, "scope"> & {scope: Scope | {protocol:"http-dynamic";zone:string}};
 export type Grant = GrantTerms & {
   id: string;

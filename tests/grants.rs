@@ -2129,7 +2129,7 @@ fn policy_survives_restart() {
     host.revoke_grant(&device, &ssh, NOW);
 
     host.restart();
-    assert_eq!(host.store().schema_version(), Ok(10));
+    assert_eq!(host.store().schema_version(), Ok(11));
     // Unchanged except for the enrollment revision it was read at.
     let reread = host.authorization(&web.id, NOW + 1).unwrap();
     assert_eq!(reread.policy_revision(), 4);
@@ -2194,7 +2194,7 @@ fn a_version_two_database_upgrades_with_zero_revisions() {
         .unwrap();
     }
     let store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(10));
+    assert_eq!(store.schema_version(), Ok(11));
     drop(store);
     let revision: i64 = raw(&path)
         .query_row("SELECT revision FROM enrollments", [], |r| r.get(0))
@@ -3211,6 +3211,7 @@ fn access_extension_rejects_empty_private_ranged_and_expired_permissions() {
 fn trusted_terms() -> TrustedHttpSpec {
     TrustedHttpSpec {
         zone: name("dev.example.com"),
+        persistent: false,
         max_lifetime: 1_200,
         quota: 2,
         expires_at: NOW + 900,
@@ -3720,6 +3721,7 @@ fn trusted_http_approval_digest_matches_the_dashboard_vectors() {
     ]);
     let terms = TrustedHttpSpec {
         zone: name("dev.example.com"),
+        persistent: false,
         max_lifetime: 3600,
         quota: 1,
         expires_at: 1_800_000_000,
@@ -4194,4 +4196,194 @@ fn archive_remove_and_retention_purge_preserve_revoked_ledgers() {
             .request_enrollment(&retry_req, retry_now, &mut Constant(9)),
         Err(carrothole::store::EnrollmentError::Revoked)
     );
+}
+
+#[test]
+fn v11_supports_persistent_trusted_http_and_replacement_migration() {
+    // 1. Verify v10 -> v11 migration preserves existing rows and foreign key integrity.
+    let dir = TempDir::new("v10-to-v11");
+    let path = dir.0.join("host.sqlite3");
+    let host_pk =
+        public(&HostIdentity::from_seed(&zeroize::Zeroizing::new([42; SEED_LEN])).unwrap());
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
+            .unwrap();
+        for sql in [
+            include_str!("../src/store/v1.sql"),
+            include_str!("../src/store/v2.sql"),
+            include_str!("../src/store/v3.sql"),
+            include_str!("../src/store/v4.sql"),
+            include_str!("../src/store/v5.sql"),
+            include_str!("../src/store/v6.sql"),
+            include_str!("../src/store/v7.sql"),
+            include_str!("../src/store/v8.sql"),
+            include_str!("../src/store/v9.sql"),
+            include_str!("../src/store/v10.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        conn.execute(
+            "INSERT INTO host_identity (singleton, public_key) VALUES (1, ?1)",
+            [host_pk.as_bytes().as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO enrollments (id, public_key, label, status, created_at, revision)
+             VALUES (?1, ?2, 'srv', 'active', 1, 1)",
+            rusqlite::params![
+                [1u8; 16].as_slice(),
+                [2u8; carrothole::identity::PUBLIC_KEY_LEN].as_slice()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grants (id, enrollment, revision, status, protocol, hostname,
+                 consent, private_network, persistent, max_lifetime, quota, created_at,
+                 expires_at, dynamic_http)
+             VALUES (?1, ?2, 1, 'active', 'http', 'dev.example.com',
+                 'automatic', 0, 0, 3600, 1, 1, 1000, 1)",
+            rusqlite::params![[3u8; 16].as_slice(), [1u8; 16].as_slice()],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, &host_pk, BUSY).unwrap();
+    assert_eq!(store.schema_version(), Ok(11));
+    drop(store);
+    let conn = raw(&path);
+    let (dyn_flag, pers_flag): (i64, i64) = conn
+        .query_row(
+            "SELECT dynamic_http, persistent FROM grants WHERE id = ?1",
+            [[3u8; 16].as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((dyn_flag, pers_flag), (1, 0));
+    let fk_broken: bool = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(!fk_broken);
+    drop(conn);
+
+    // 2. Persistent trusted HTTP grant binds persistent in digest and allows persistent routes + replacement.
+    let mut host = Host::new("trusted-http-persistent");
+    let mut passkey = Passkey::new(1);
+    let session = host.passkey_session(&mut passkey);
+    let device = host.active_device(51);
+    let temp_terms = trusted_terms();
+    let pers_terms = TrustedHttpSpec {
+        persistent: true,
+        ..temp_terms.clone()
+    };
+    assert_ne!(
+        trusted_subject(&device, &[], &temp_terms, true),
+        trusted_subject(&device, &[], &pers_terms, true)
+    );
+    let proof = host.passkey_command(
+        &session,
+        &mut passkey,
+        OwnerAction::ApproveEnrollment,
+        trusted_subject(&device, &[], &pers_terms, true),
+        1,
+    );
+    assert_eq!(
+        approve_trusted(
+            &mut host,
+            &device,
+            proof,
+            &[],
+            &pers_terms,
+            true,
+            &trusted_zone()
+        ),
+        Ok(2)
+    );
+
+    let pers_route = RouteSpec {
+        persistent: true,
+        ..http_route(Some("svc.dev.example.com"), 3773)
+    };
+    let private_route = RouteSpec {
+        private_network: true,
+        destination: Destination::Http(addr("10.0.0.5:3773")),
+        ..pers_route.clone()
+    };
+    assert_eq!(
+        trusted_request(&mut host, &device, 1, private_route, NOW),
+        Err(PolicyError::PrivateNetworkNotGranted)
+    );
+    let first = trusted_request(&mut host, &device, 1, pers_route.clone(), NOW).unwrap();
+    assert!(first.persistent);
+    assert_eq!(first.status, RequestStatus::Approved);
+
+    // Verify replacement succeeds through the v11 route_reservations_transfer_checked trigger.
+    let db_path = host.database();
+    let second_id = RequestId::from_bytes([0x99u8; 16]);
+    let second_digest = [0x88u8; 32];
+    let second_op = [0x77u8; 16];
+    let second_intent = [0x66u8; 32];
+    host.state = None;
+    let conn = raw(&db_path);
+    conn.execute(
+        "INSERT INTO route_reservations (request, protocol, hostname, persistent, state,
+             session_generation, local_bound, ingress_verified)
+         VALUES (?1, 'http', 'svc.dev.example.com', 1, 'ready', 1, 1, 1)",
+        [first.id.as_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE route_requests SET status = 'released' WHERE id = ?1",
+        [first.id.as_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO route_requests (
+             id, digest, enrollment, grant_id, operation, intent, policy_revision,
+             protocol, hostname, public_port, scheme, address, port, server_name,
+             trust_root, private_network, persistent, lifetime, status, created_at,
+             confirm_by, expires_at, denied, archived_at
+         ) VALUES (
+             ?1, ?2, ?3, ?4, ?5, ?6, 2,
+             'http', 'svc.dev.example.com', NULL, 'http', X'7f000001', 3774, NULL,
+             NULL, 0, 1, 1200, 'approved', ?7,
+             NULL, ?8, 0, NULL
+         )",
+        rusqlite::params![
+            second_id.as_bytes().as_slice(),
+            second_digest.as_slice(),
+            device.enrollment.as_bytes().as_slice(),
+            first.grant.as_bytes().as_slice(),
+            second_op.as_slice(),
+            second_intent.as_slice(),
+            NOW as i64,
+            (NOW + 900) as i64,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE route_reservations SET request = ?1 WHERE request = ?2",
+        rusqlite::params![
+            second_id.as_bytes().as_slice(),
+            first.id.as_bytes().as_slice()
+        ],
+    )
+    .unwrap();
+    let owner_req: Vec<u8> = conn
+        .query_row(
+            "SELECT request FROM route_reservations WHERE hostname = 'svc.dev.example.com'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner_req, second_id.as_bytes());
 }

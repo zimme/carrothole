@@ -84,7 +84,7 @@ test('zone approval binds limits and distinguishes extensions using the Rust vec
   assert.equal(await enrollmentApprovalDigest(enrollment, [], false, terms), expected);
   assert.equal(await enrollmentApprovalDigest(enrollment, [], true, terms),
     '16fad18c605cf892230d6fe86e67f6e0f5b6dd42696f679ff68579cba5727692');
-  for (const change of [{zone: 'other.example.com'}, {quota: 2}, {expiresAt: 1800000001}, {maxLifetimeSeconds: 60}]) {
+  for (const change of [{zone: 'other.example.com'}, {persistent: true}, {quota: 2}, {expiresAt: 1800000001}, {maxLifetimeSeconds: 60}]) {
     assert.notEqual(await enrollmentApprovalDigest(enrollment, [], false, {...terms, ...change}), expected);
   }
 });

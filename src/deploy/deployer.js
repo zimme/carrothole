@@ -459,7 +459,9 @@ function buildEnv(manifest, appPzId, dnsZoneId, appCdn) {
   if (manifest.forward_client_ip) {
     pairs.push(["CARROTHOLE_FORWARD_CLIENT_IP", "true"]);
   }
-  if (manifest.provisioning.mode === "integrated") {
+  if (manifest.provisioning.mode === "reviewed") {
+    pairs.push(["CARROTHOLE_TRUSTED_HTTP_ZONE", manifest.domain]);
+  } else if (manifest.provisioning.mode === "integrated") {
     pairs.push(["CARROTHOLE_PROVISION_API_KEY_FILE", "/data/provision-api-key"]);
     if (appCdn) pairs.push(["CARROTHOLE_PROVISION_DNS_TARGET", appCdn]);
     if (dnsZoneId) pairs.push(["CARROTHOLE_PROVISION_DNS_ZONE_ID", String(dnsZoneId)]);

@@ -154,10 +154,10 @@ export async function enrollmentApprovalDigest(enrollment, grants, extendAccess 
   const base = !extendAccess && !grants.length ? enrollmentHash
     : await objectDigest(extendAccess ? "enrollment-access-extension" : "enrollment-grants", canonical);
   if (!trustedHttp) return base;
-  const {zone, expiresAt, maxLifetimeSeconds, quota} = trustedHttp;
+  const {zone, persistent = false, expiresAt, maxLifetimeSeconds, quota} = trustedHttp;
   const dynamic = await grantCreationDigest(enrollment.id, {
     scope: {protocol: "http-dynamic", zone}, consent: "automatic",
-    privateNetwork: false, persistent: false, expiresAt, maxLifetimeSeconds, quota,
+    privateNetwork: false, persistent: Boolean(persistent), expiresAt, maxLifetimeSeconds, quota,
   });
   return await objectDigest(extendAccess ? "enrollment-trusted-http-extension" : "enrollment-trusted-http",
     hexBytes(base + dynamic));

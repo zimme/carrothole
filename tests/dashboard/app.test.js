@@ -802,8 +802,12 @@ test('dashboard runs passkey registration, sign-in, SSE, telemetry, tunnel stop/
     await form.submit();
     assert.equal(approvalWrites(), writesBeforeCancel);
     await field('approval-trusted').click();
+    assert.equal(field('approval-dynamic').checked, true);
+    assert.equal(field('approval-persistent').disabled, false);
+    field('approval-persistent').checked = true;
     await form.submit();
     assert.equal(approvalWrites(), writesBeforeCancel + 1);
+    assert.equal(bodies.at(-1).trustedHttp.persistent, true);
 
     // Activity search, filter, and pagination
     await field('activity-section').toggle(true);

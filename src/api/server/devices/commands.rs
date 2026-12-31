@@ -31,6 +31,8 @@ pub(super) struct Command {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct TrustedHttpInput {
     zone: String,
+    #[serde(default)]
+    persistent: bool,
     max_lifetime_seconds: u64,
     quota: u32,
     expires_at: u64,
@@ -40,6 +42,7 @@ impl TrustedHttpInput {
     fn terms(&self) -> Option<TrustedHttpSpec> {
         Some(TrustedHttpSpec {
             zone: Hostname::parse(&self.zone).ok()?,
+            persistent: self.persistent,
             max_lifetime: self.max_lifetime_seconds,
             quota: self.quota,
             expires_at: self.expires_at,

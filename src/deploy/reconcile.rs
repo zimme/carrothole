@@ -259,7 +259,12 @@ fn desired_env(
         entries.push(("CARROTHOLE_WEBSOCKET_HOSTS".to_owned(), ws_hosts.join(",")));
     }
     match manifest.provisioning.mode {
-        ProvisioningMode::Reviewed => {}
+        ProvisioningMode::Reviewed => {
+            entries.push((
+                "CARROTHOLE_TRUSTED_HTTP_ZONE".to_owned(),
+                manifest.domain.clone(),
+            ));
+        }
         ProvisioningMode::Integrated => {
             entries.push((
                 "CARROTHOLE_PROVISION_API_KEY_FILE".to_owned(),
@@ -2229,6 +2234,11 @@ mod tests {
                 let cfg = crate::config::HostConfig::from_lookup(|k| env_map.get(k).cloned())
                     .unwrap_or_else(|e| panic!("mode={mode:?} forward={forward_client_ip}: {e}"));
                 assert_eq!(cfg.forward_client_ip, forward_client_ip);
+                let expected_zone = match mode {
+                    ProvisioningMode::Reviewed | ProvisioningMode::Integrated => "example.com",
+                    ProvisioningMode::Worker => "apps.example.com",
+                };
+                assert_eq!(cfg.trusted_http_zone.as_deref(), Some(expected_zone));
             }
         }
     }

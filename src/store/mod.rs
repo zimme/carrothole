@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("v8.sql"),
     include_str!("v9.sql"),
     include_str!("v10.sql"),
+    include_str!("v11.sql"),
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -155,7 +156,7 @@ impl Store {
             conn,
             host: host.clone(),
         };
-        store.bootstrap(|tx| {
+        let needs_v11 = store.bootstrap(|tx| {
             let conn = tx.connection();
             // The exclusive lock is already held; keep it after commit for the
             // lifetime of this connection.
@@ -165,7 +166,7 @@ impl Store {
             if version > MIGRATIONS.len() {
                 return Err(StoreError::UnsupportedSchema);
             }
-            for (index, migration) in MIGRATIONS.iter().enumerate().skip(version) {
+            for (index, migration) in MIGRATIONS.iter().enumerate().take(10).skip(version) {
                 conn.execute_batch(migration)?;
                 conn.pragma_update(None, "user_version", index as i64 + 1)?;
             }
@@ -173,17 +174,42 @@ impl Store {
                 .query_row("SELECT public_key FROM host_identity", [], |r| r.get(0))
                 .optional()?;
             match bound {
-                Some(key) if key == host.as_bytes() => Ok(()),
+                Some(key) if key == host.as_bytes() => Ok(version < 11),
                 Some(_) => Err(StoreError::IdentityMismatch),
                 None => {
                     conn.execute(
                         "INSERT INTO host_identity (singleton, public_key) VALUES (1, ?1)",
                         [host.as_bytes().as_slice()],
                     )?;
-                    Ok(())
+                    Ok(version < 11)
                 }
             }
         })?;
+        if needs_v11 {
+            // Table rebuild in v11 requires foreign_keys = OFF outside the transaction.
+            // The connection still holds PRAGMA locking_mode = EXCLUSIVE.
+            store.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let result = store.bootstrap(|tx| {
+                let conn = tx.connection();
+                conn.execute_batch(MIGRATIONS[10])?;
+                let mut check = conn.prepare("PRAGMA foreign_key_check")?;
+                let broken = check.exists([])?;
+                drop(check);
+                if broken {
+                    return Err(StoreError::Constraint);
+                }
+                conn.pragma_update(None, "user_version", 11_i64)?;
+                Ok(())
+            });
+            store.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            let enforced: i64 = store
+                .conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            if enforced != 1 {
+                return Err(StoreError::ForeignKeysUnavailable);
+            }
+            result?;
+        }
         Ok(store)
     }
 
@@ -216,16 +242,16 @@ impl Store {
 
     /// The opening transaction: `EXCLUSIVE` from its first statement, so migrations
     /// and the identity binding run while every other opener is locked out.
-    fn bootstrap(
+    fn bootstrap<T>(
         &mut self,
-        f: impl FnOnce(&Tx<'_>) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
+        f: impl FnOnce(&Tx<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let tx = Tx(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Exclusive)?);
-        f(&tx)?;
+        let value = f(&tx)?;
         tx.0.commit()?;
-        Ok(())
+        Ok(value)
     }
 
     pub(crate) fn reader(&self) -> &Connection {

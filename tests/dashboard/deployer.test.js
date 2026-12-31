@@ -360,6 +360,10 @@ test('reconcile configures CARROTHOLE_WEBSOCKET_HOSTS and EnableWebSockets on ap
     envVars.find((e) => e.name === 'CARROTHOLE_FORWARD_CLIENT_IP'),
     { name: 'CARROTHOLE_FORWARD_CLIENT_IP', value: 'true' },
   );
+  assert.deepEqual(
+    envVars.find((e) => e.name === 'CARROTHOLE_TRUSTED_HTTP_ZONE'),
+    { name: 'CARROTHOLE_TRUSTED_HTTP_ZONE', value: 'example.com' },
+  );
   const appPolicy = calls.find((c) => c.url === 'https://api.bunny.net/pullzone/11' && c.method === 'POST');
   assert.equal(appPolicy.body.EnableWebSockets, true);
 });

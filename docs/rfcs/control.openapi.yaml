@@ -1554,7 +1554,8 @@ components:
           additionalProperties: false
           required: [zone, quota, maxLifetimeSeconds, expiresAt]
           properties:
-            zone: { type: string, description: Exact configured zone for temporary loopback HTTP names }
+            zone: { type: string, description: Exact configured zone for loopback HTTP names }
+            persistent: { type: boolean, default: false, description: Allow persistent routes under the zone }
             quota: { type: integer, minimum: 1, maximum: 64 }
             maxLifetimeSeconds: { type: integer, minimum: 1, maximum: 2592000 }
             expiresAt: { $ref: "#/components/schemas/UnixSeconds" }

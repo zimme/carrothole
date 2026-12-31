@@ -1083,7 +1083,7 @@ function openApproval(enrollment, suggestions, existing = []) {
   $("approval-dynamic").checked = false;
   $("approval-dynamic").disabled = !dynamicZone;
   $("approval-dynamic-label").textContent = dynamicZone
-    ? `Allow new HTTP names under ${dynamicZone} without further approval. Temporary loopback routes only. DNS and certificates may take time.` : "";
+    ? `Allow new HTTP names under ${dynamicZone} without further approval (loopback only; check persistent below for Docker Compose or Kubernetes controllers).` : "";
   $("approval-trusted").disabled = (!available && !dynamicZone) || available > MAX_APPROVAL_SCOPES || Boolean(suggestions?.truncated);
   if ($("approval-trusted").disabled) {
     $("approval-scope-message").textContent = available
@@ -1163,10 +1163,9 @@ function refreshApproval() {
   const dynamic = approval.dynamicZone && $("approval-dynamic").checked;
   const exactCount = approval.choices.filter(({ input }) => input.checked).length;
   const count = exactCount + Number(Boolean(dynamic));
-  for (const id of /** @type {const} */ (["approval-confirm", "approval-persistent"])) {
-    $(id).disabled = Boolean(dynamic);
-    if (dynamic) $(id).checked = false;
-  }
+  $("approval-confirm").disabled = Boolean(dynamic);
+  if (dynamic) $("approval-confirm").checked = false;
+  $("approval-persistent").disabled = false;
   $("approval-options").hidden = !count;
   const extending = approval.enrollment.status === "active";
   $("approval-identity-only-choice").hidden = extending || Boolean(count);
@@ -1232,7 +1231,7 @@ async function submitApproval(event) {
   try {
     await approveEnrollment(review.enrollment, grants, {
       extendAccess: review.enrollment.status === "active",
-      trustedHttp: zone ? { zone, quota, maxLifetimeSeconds, expiresAt } : undefined,
+      trustedHttp: zone ? { zone, persistent: $("approval-persistent").checked, quota, maxLifetimeSeconds, expiresAt } : undefined,
       request: req,
       getAssertion,
       signal: controller.signal,

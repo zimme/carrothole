@@ -410,6 +410,14 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                 if seconds == 0 || !h.is_current() {
                     return None;
                 }
+                let dynamic_http = store
+                    .reader()
+                    .query_row(
+                        "SELECT dynamic_http FROM grants WHERE id = ?1",
+                        [auth.grant().as_bytes().as_slice()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .ok()?;
                 let lease = Arc::new(Lease {
                     gate: Gate {
                         id: super::provision::publication_id(
@@ -421,7 +429,7 @@ impl<S: ReliableSession + 'static> Runtime<S> {
                     runtime: runtime.clone(),
                     auth,
                     cancel,
-                    dynamic_http: false,
+                    dynamic_http,
                     in_flight: AtomicUsize::new(0),
                     drained: Notify::new(),
                 });
@@ -501,13 +509,16 @@ impl<S: ReliableSession + 'static> Runtime<S> {
 fn viewer_route(
     name: &str,
     dynamic_http: bool,
+    persistent: bool,
     websocket_hosts: &BTreeSet<String>,
     forward_client_ip: bool,
 ) -> Option<HttpRoute> {
     let route = HttpRoute::new(name, OriginScheme::Http, name, 80).ok()?;
+    let allow_ws = (!dynamic_http && websocket_hosts.contains(name))
+        || (dynamic_http && persistent && websocket_hosts.contains(name));
     Some(
         route
-            .with_websocket(!dynamic_http && websocket_hosts.contains(name))
+            .with_websocket(allow_ws)
             .with_forward_client_ip(forward_client_ip),
     )
 }
@@ -549,7 +560,13 @@ impl Registry {
     ) -> Option<(Arc<Lease>, HttpRoute, InFlightGuard)> {
         let lease = self.routes.lock().ok()?.get(name)?.upgrade()?;
         lease.gate.status().is_none().then_some(())?;
-        let route = viewer_route(name, lease.dynamic_http, websocket_hosts, forward_client_ip)?;
+        let route = viewer_route(
+            name,
+            lease.dynamic_http,
+            lease.auth.persistent(),
+            websocket_hosts,
+            forward_client_ip,
+        )?;
         let guard = lease.enter_in_flight();
         Some((lease, route, guard))
     }
@@ -1103,15 +1120,19 @@ mod tests {
         let plain_route = HttpRoute::new(name, OriginScheme::Http, name, 80).unwrap();
 
         assert_eq!(
-            viewer_route(name, true, &allowlist, false),
+            viewer_route(name, true, false, &allowlist, false),
             Some(plain_route.clone())
         );
         assert_eq!(
-            viewer_route(name, false, &allowlist, false),
+            viewer_route(name, true, true, &allowlist, false),
             Some(plain_route.clone().with_websocket(true)),
         );
         assert_eq!(
-            viewer_route(name, false, &BTreeSet::new(), true),
+            viewer_route(name, false, false, &allowlist, false),
+            Some(plain_route.clone().with_websocket(true)),
+        );
+        assert_eq!(
+            viewer_route(name, false, false, &BTreeSet::new(), true),
             Some(plain_route.with_forward_client_ip(true))
         );
     }

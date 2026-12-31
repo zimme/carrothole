@@ -322,10 +322,11 @@ pub fn access_extension_digest(
     grant_batch_digest("enrollment-access-extension", identity, id, grants)
 }
 
-/// Passkey-approved limits for temporary loopback HTTP on available exact names.
+/// Passkey-approved limits for loopback HTTP on available exact names in a zone.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedHttpSpec {
     pub zone: Hostname,
+    pub persistent: bool,
     pub max_lifetime: u64,
     pub quota: u32,
     pub expires_at: u64,
@@ -337,7 +338,7 @@ impl TrustedHttpSpec {
             scope: GrantScope::HttpDynamic(self.zone.clone()),
             consent: Consent::Automatic,
             private_network: false,
-            persistent: false,
+            persistent: self.persistent,
             max_lifetime: self.max_lifetime,
             quota: self.quota,
             expires_at: self.expires_at,

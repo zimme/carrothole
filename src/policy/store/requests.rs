@@ -1155,8 +1155,21 @@ fn check_http_replacement(
         GrantStatus::Revoked => return Err(PolicyError::Revoked),
         _ => return Err(PolicyError::Expired),
     }
-    if grant.spec.scope != GrantScope::Http(host.clone()) {
-        return Err(PolicyError::NoGrant);
+    match &grant.spec.scope {
+        GrantScope::Http(granted) if granted == &host => {}
+        GrantScope::HttpDynamic(zone) => {
+            reserved.check_trusted_http_name(zone, &host)?;
+            let has_foreign_grant: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants WHERE protocol = 'http' AND dynamic_http = 0
+                 AND status = 'active' AND hostname = ?1 AND enrollment <> ?2)",
+                params![host.as_str(), enrollment.as_bytes().as_slice()],
+                |row| row.get(0),
+            )?;
+            if has_foreign_grant {
+                return Err(PolicyError::NoGrant);
+            }
+        }
+        _ => return Err(PolicyError::NoGrant),
     }
     if grant.spec.consent != Consent::Automatic {
         return Err(PolicyError::NotActive);

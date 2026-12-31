@@ -451,9 +451,9 @@ cp src/policy/store/requests.rs "$work/src/policy/store/requests.rs"
 cp src/policy/store/queries.rs "$work/src/policy/store/queries.rs"
 
 sed "s/SELECT RAISE(ABORT, 'overlapping grant');/SELECT 1;/" \
-  src/store/v7.sql > "$work/src/store/v7.sql"
+  src/store/v11.sql > "$work/src/store/v11.sql"
 require_failed_test overlapping_grants_are_rejected_across_enrollments --test grants
-cp src/store/v7.sql "$work/src/store/v7.sql"
+cp src/store/v11.sql "$work/src/store/v11.sql"
 
 # Grants per enrollment are bounded. The store witness removes both its check and
 # its naming of the schema refusal.
@@ -528,14 +528,14 @@ require_failed_test schema_enforces_terminal_states_and_immutable_terms --test g
 cp src/store/v3.sql "$work/src/store/v3.sql"
 
 sed "s/WHERE grant_id = NEW.id AND status IN ('awaiting', 'approved');/WHERE 0;/" \
-  src/store/v3.sql > "$work/src/store/v3.sql"
+  src/store/v11.sql > "$work/src/store/v11.sql"
 require_failed_test revoking_a_grant_ends_only_its_own_requests --test grants
-cp src/store/v3.sql "$work/src/store/v3.sql"
+cp src/store/v11.sql "$work/src/store/v11.sql"
 
 sed "s/SELECT 'disconnect', NEW.id, NULL, NEW.revision WHERE OLD.status = 'active';/SELECT 'disconnect', NEW.id, NULL, NEW.revision WHERE 0;/" \
-  src/store/v3.sql > "$work/src/store/v3.sql"
+  src/store/v11.sql > "$work/src/store/v11.sql"
 require_failed_test revocation_wins_against_delayed_confirmation_session_issuance_and_provisioning --test grants
-cp src/store/v3.sql "$work/src/store/v3.sql"
+cp src/store/v11.sql "$work/src/store/v11.sql"
 
 # A04 review witnesses.
 
@@ -1345,9 +1345,9 @@ require_failed_test identity::keyfile::tests::effective_identity_matches_the_ker
 cp src/fs_private.rs "$work/src/fs_private.rs"
 
 # Atomic persistent HTTP route replacement requires schema v8, automatic grant, and exact staged target.
-sed 's/WHEN NEW.request <> OLD.request AND NOT (/WHEN 0 AND NOT (/' src/store/v8.sql > "$work/src/store/v8.sql"
+sed 's/WHEN NEW.request <> OLD.request AND NOT (/WHEN 0 AND NOT (/' src/store/v11.sql > "$work/src/store/v11.sql"
 require_failed_test schema_v8_blocks_unauthorized_reservation_transfers --test grants
-cp src/store/v8.sql "$work/src/store/v8.sql"
+cp src/store/v11.sql "$work/src/store/v11.sql"
 sed 's/if grant.spec.consent != Consent::Automatic {/if false {/' src/policy/store/requests.rs > "$work/src/policy/store/requests.rs"
 require_failed_test atomic_http_route_replacement_swaps_reservation_and_preserves_old_route_on_refusal --test sessions
 sed 's/if spec.private_network \&\& !grant.spec.private_network {/if false {/' src/policy/store/requests.rs > "$work/src/policy/store/requests.rs"

@@ -2481,7 +2481,7 @@ fn a_version_one_database_upgrades_in_place() {
         .unwrap();
     }
     let mut store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(10));
+    assert_eq!(store.schema_version(), Ok(11));
     let (_, outcome) =
         OwnerAuthority::bootstrap(&mut store, owner_commitment(), rp(), NOW).unwrap();
     assert_eq!(outcome, Bootstrap::Created);
@@ -3519,6 +3519,7 @@ mod dashboard {
 
         let trusted_http = carrothole::policy::TrustedHttpSpec {
             zone: Hostname::parse("dev.example.com").unwrap(),
+            persistent: false,
             max_lifetime: 1_800,
             quota: 4,
             expires_at: now + 86_400,
@@ -4235,7 +4236,7 @@ fn schema_v9_migrates_existing_credentials_and_keeps_identity_immutable() {
     }
 
     let mut store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(10));
+    assert_eq!(store.schema_version(), Ok(11));
     let (owner, _) = OwnerAuthority::bootstrap(&mut store, owner_commitment(), rp(), NOW).unwrap();
     assert!(!owner.needs_first_passkey(&store).unwrap());
 
