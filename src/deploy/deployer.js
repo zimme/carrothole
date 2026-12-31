@@ -4,7 +4,7 @@
 //
 // Plain environment variables:
 //   CARROTHOLE_REPO        (owner/repo)
-//   CARROTHOLE_TAG_PREFIX  (optional custom prefix; defaults to YYYY.MM.N CalVer tags)
+//   CARROTHOLE_TAG_PREFIX  (optional custom prefix prepended to YYYY.MM.N CalVer tags)
 //   CARROTHOLE_APP_ID      (Magic Containers app ID)
 //   CARROTHOLE_MGMT_PZ_ID  (management Pull Zone ID)
 //   CARROTHOLE_APP_PZ_ID   (application Pull Zone ID)
@@ -339,7 +339,7 @@ function extractDeployTag(event, payload, tagPrefix) {
   }
   if (typeof tag !== "string" || !tag) return null;
   if (typeof tagPrefix === "string" && tagPrefix.length > 0) {
-    return tag.startsWith(tagPrefix) ? tag : null;
+    return tag.startsWith(tagPrefix) && isVersionTag(tag.slice(tagPrefix.length)) ? tag : null;
   }
   return isVersionTag(tag) ? tag : null;
 }

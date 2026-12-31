@@ -138,25 +138,27 @@ test('webhook ignores non-matching tags and rejects wrong repo', async () => {
   }
 
   // Optional custom prefix still filters strictly when configured.
-  const customIgnored = JSON.stringify({
-    ref: 'refs/tags/2026.12.1',
-    after: COMMIT_SHA,
-    repository: { full_name: 'zimme/example-deploy' },
-  });
-  const res3 = await handleRequest(
-    new Request('https://deployer.b-cdn.net/webhook', {
-      method: 'POST',
-      headers: {
-        'x-github-event': 'push',
-        'x-github-delivery': nextDeliveryId(),
-        'x-hub-signature-256': sign(customIgnored),
-      },
-      body: customIgnored,
-    }),
-    baseEnv({ CARROTHOLE_TAG_PREFIX: 'prod-' }),
-  );
-  assert.equal(res3.status, 200);
-  assert.deepEqual(await res3.json(), { ok: true, ignored: true });
+  for (const ref of ['refs/tags/2026.12.1', 'refs/tags/prod-1.0.0', 'refs/tags/prod-2026.12.31.1']) {
+    const customIgnored = JSON.stringify({
+      ref,
+      after: COMMIT_SHA,
+      repository: { full_name: 'zimme/example-deploy' },
+    });
+    const res3 = await handleRequest(
+      new Request('https://deployer.b-cdn.net/webhook', {
+        method: 'POST',
+        headers: {
+          'x-github-event': 'push',
+          'x-github-delivery': nextDeliveryId(),
+          'x-hub-signature-256': sign(customIgnored),
+        },
+        body: customIgnored,
+      }),
+      baseEnv({ CARROTHOLE_TAG_PREFIX: 'prod-' }),
+    );
+    assert.equal(res3.status, 200);
+    assert.deepEqual(await res3.json(), { ok: true, ignored: true });
+  }
 
   for (const tag of ['2026.01.1', '2026.12.1', '2026.12.26', '2026.12.42']) {
     assert.equal(isVersionTag(tag), true, tag);
