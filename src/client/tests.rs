@@ -78,6 +78,7 @@ async fn auto_connector_falls_back_to_wss_when_quic_is_unreachable() {
         application_listen: app_listen,
         public_http: false,
         forward_client_ip: false,
+        archive_retention_days: 30,
         websocket_hosts: Default::default(),
         owner_public_key: owner_key,
     };
@@ -283,6 +284,7 @@ async fn exercise_connector_pref(
         application_listen: app_listen,
         trusted_http_zone: None,
         integrated: None,
+        archive_retention_days: 30,
         provision_public_key: None,
         forward_client_ip: false,
         websocket_hosts: ["api.example.test".to_owned()].into_iter().collect(),

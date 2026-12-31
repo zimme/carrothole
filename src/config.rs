@@ -33,6 +33,9 @@ pub const UDP_LOOPBACK: &str = "CARROTHOLE_UDP_LOOPBACK";
 pub const TCP_LOOPBACK: &str = "CARROTHOLE_TCP_LOOPBACK";
 pub const WEBSOCKET_HOSTS: &str = "CARROTHOLE_WEBSOCKET_HOSTS";
 pub const FORWARD_CLIENT_IP: &str = "CARROTHOLE_FORWARD_CLIENT_IP";
+pub const ARCHIVE_RETENTION_DAYS: &str = "CARROTHOLE_ARCHIVE_RETENTION_DAYS";
+pub const DEFAULT_ARCHIVE_RETENTION_DAYS: u64 = 30;
+pub const MAX_ARCHIVE_RETENTION_DAYS: u64 = 3_650;
 pub const PUBLIC_HTTP: &str = "CARROTHOLE_PUBLIC_HTTP";
 pub const QUIC_LISTEN: &str = "CARROTHOLE_QUIC_LISTEN";
 pub const QUIC_CERT_DER: &str = "CARROTHOLE_QUIC_CERT_DER";
@@ -54,6 +57,7 @@ pub enum Invalid {
     NotAuthority,
     ConflictingQuicCredentials,
     InvalidPublication,
+    InvalidRetention,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -170,6 +174,8 @@ pub struct HostConfig {
     /// Explicit operator opt-in for approved routes on a non-loopback HTTP listener.
     pub public_http: bool,
     pub forward_client_ip: bool,
+    /// Days to keep archived revoked/ended records before automatic purge (0 disables).
+    pub archive_retention_days: u64,
     pub websocket_hosts: BTreeSet<String>,
     /// Offline owner key commitment that authorizes recovery and owner commands.
     pub owner_public_key: OwnerKeyCommitment,
@@ -255,7 +261,7 @@ impl HostConfig {
         APPLICATION_LISTEN,
         OWNER_PUBLIC_KEY,
     ];
-    pub const KEYS: [&'static str; 24] = [
+    pub const KEYS: [&'static str; 25] = [
         API_KEY,
         API_KEY_FILE,
         DNS_ZONE_ID,
@@ -280,7 +286,12 @@ impl HostConfig {
         PUBLIC_HTTP,
         WEBSOCKET_HOSTS,
         FORWARD_CLIENT_IP,
+        ARCHIVE_RETENTION_DAYS,
     ];
+
+    pub fn archive_retention_seconds(&self) -> Option<u64> {
+        (self.archive_retention_days > 0).then(|| self.archive_retention_days * 86_400)
+    }
 
     pub fn application_enabled(&self) -> bool {
         self.application_listen.ip().is_loopback() || self.public_http
@@ -347,6 +358,21 @@ impl HostConfig {
         }
         let public_http = optional_bool(&get, PUBLIC_HTTP)?;
         let forward_client_ip = optional_bool(&get, FORWARD_CLIENT_IP)?;
+        let archive_retention_days = match optional(&get, ARCHIVE_RETENTION_DAYS)? {
+            None => DEFAULT_ARCHIVE_RETENTION_DAYS,
+            Some(raw) => {
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    ConfigError::Invalid(ARCHIVE_RETENTION_DAYS, Invalid::InvalidRetention)
+                })?;
+                if parsed > MAX_ARCHIVE_RETENTION_DAYS || raw != parsed.to_string() {
+                    return Err(ConfigError::Invalid(
+                        ARCHIVE_RETENTION_DAYS,
+                        Invalid::InvalidRetention,
+                    ));
+                }
+                parsed
+            }
+        };
         let udp_loopback = optional_bool(&get, UDP_LOOPBACK)?;
         let tcp_loopback = optional_bool(&get, TCP_LOOPBACK)?;
         let ephemeral = optional_bool(&get, QUIC_EPHEMERAL)?;
@@ -453,6 +479,7 @@ impl HostConfig {
             application_listen,
             public_http,
             forward_client_ip,
+            archive_retention_days,
             websocket_hosts,
             owner_public_key,
             quic,

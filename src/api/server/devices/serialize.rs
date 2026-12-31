@@ -30,7 +30,8 @@ pub(super) fn render_grant(grant: &crate::policy::GrantView) -> Value {
         "consent":match grant.spec.consent { crate::Consent::Automatic => "automatic", crate::Consent::Confirm => "confirm" },
         "privateNetwork":grant.spec.private_network, "persistent":grant.spec.persistent,
         "maxLifetimeSeconds":grant.spec.max_lifetime, "quota":grant.spec.quota,
-        "createdAt":grant.created_at, "expiresAt":grant.spec.expires_at
+        "createdAt":grant.created_at, "expiresAt":grant.spec.expires_at,
+        "archivedAt":grant.archived_at
     })
 }
 
@@ -77,7 +78,7 @@ pub(super) fn render_route_request(request: &crate::policy::RouteRequestView) ->
             crate::policy::RequestStatus::Released => "released",
         },
         "createdAt":request.created_at, "confirmBy":request.confirm_by,
-        "expiresAt":request.expires_at
+        "expiresAt":request.expires_at, "archivedAt":request.archived_at
     })
 }
 
@@ -263,10 +264,14 @@ pub(super) fn overview(
     session: &crate::owner::ReadSession,
     activity: &Activity,
     registry: &crate::api::server::application::Registry,
+    archive_retention_days: u64,
     now: u64,
 ) -> Output {
     match overview_value(store, authority, session, activity, registry, now) {
-        Some(body) => reply(200, body),
+        Some(mut body) => {
+            body["archiveRetentionDays"] = json!(archive_retention_days);
+            reply(200, body)
+        }
         None => internal(),
     }
 }

@@ -2481,7 +2481,7 @@ fn a_version_one_database_upgrades_in_place() {
         .unwrap();
     }
     let mut store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(9));
+    assert_eq!(store.schema_version(), Ok(10));
     let (_, outcome) =
         OwnerAuthority::bootstrap(&mut store, owner_commitment(), rp(), NOW).unwrap();
     assert_eq!(outcome, Bootstrap::Created);
@@ -3089,6 +3089,7 @@ mod dashboard {
                 integrated: None,
                 provision_public_key: None,
                 forward_client_ip: false,
+                archive_retention_days: 30,
                 websocket_hosts: Default::default(),
                 public_http: false,
                 quic: None,
@@ -3215,6 +3216,7 @@ mod dashboard {
                 integrated: None,
                 provision_public_key: None,
                 forward_client_ip: false,
+                archive_retention_days: 30,
                 websocket_hosts: Default::default(),
                 public_http: false,
                 quic: None,
@@ -3798,6 +3800,7 @@ mod dashboard {
                 integrated: None,
                 provision_public_key: None,
                 forward_client_ip: false,
+                archive_retention_days: 30,
                 websocket_hosts: Default::default(),
                 public_http: false,
                 quic: None,
@@ -4003,6 +4006,7 @@ mod dashboard {
                 integrated: None,
                 provision_public_key: None,
                 forward_client_ip: false,
+                archive_retention_days: 30,
                 websocket_hosts: Default::default(),
                 public_http: false,
                 quic: None,
@@ -4123,9 +4127,11 @@ mod dashboard {
         let (status, _, list) = browser2.send("GET", "passkeys", None).await;
         assert_eq!(status, 200);
         let items = list["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1);
-        let auth2_id = items[0]["id"].as_str().unwrap().to_owned();
-        let auth2_digest = items[0]["digest"].as_str().unwrap().to_owned();
+        assert_eq!(items.len(), 2);
+        let active_items: Vec<_> = items.iter().filter(|i| i["active"] == true).collect();
+        assert_eq!(active_items.len(), 1);
+        let auth2_id = active_items[0]["id"].as_str().unwrap().to_owned();
+        let auth2_digest = active_items[0]["digest"].as_str().unwrap().to_owned();
         let set_revision = list["revision"].as_u64().unwrap();
 
         let remove2 = json!({
@@ -4151,8 +4157,11 @@ mod dashboard {
 
         let (status, _, list) = browser2.send("GET", "passkeys", None).await;
         assert_eq!(status, 200);
-        assert_eq!(list["items"].as_array().unwrap().len(), 1);
-        assert_eq!(list["items"][0]["id"], auth2_id);
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let active_items: Vec<_> = items.iter().filter(|i| i["active"] == true).collect();
+        assert_eq!(active_items.len(), 1);
+        assert_eq!(active_items[0]["id"], auth2_id);
 
         server.abort();
         let _ = server.await;
@@ -4226,7 +4235,7 @@ fn schema_v9_migrates_existing_credentials_and_keeps_identity_immutable() {
     }
 
     let mut store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(9));
+    assert_eq!(store.schema_version(), Ok(10));
     let (owner, _) = OwnerAuthority::bootstrap(&mut store, owner_commitment(), rp(), NOW).unwrap();
     assert!(!owner.needs_first_passkey(&store).unwrap());
 

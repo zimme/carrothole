@@ -86,9 +86,16 @@ struct GrantProofInput {
     assertion: owner::AssertionInput,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ArchiveInput {
+    pub(super) archived: bool,
+}
+
 pub(super) enum WriteInput {
     Command(Command),
     CreateGrant(CreateGrantInput),
+    Archive(ArchiveInput),
 }
 
 fn grant_spec(input: &CreateGrantInput) -> Option<GrantSpec> {
@@ -218,12 +225,16 @@ pub(super) fn command(
     let Some(
         action @ (OwnerAction::ApproveEnrollment
         | OwnerAction::RevokeEnrollment
+        | OwnerAction::DeleteEnrollment
         | OwnerAction::ChangeGrant
+        | OwnerAction::DeleteGrant
         | OwnerAction::ConfirmRequest
         | OwnerAction::DenyRequest
         | OwnerAction::StopRoute
+        | OwnerAction::DeleteRequest
         | OwnerAction::RegisterPasskey
-        | OwnerAction::RemovePasskey),
+        | OwnerAction::RemovePasskey
+        | OwnerAction::DeletePasskey),
     ) = OwnerAction::parse(&input.action)
     else {
         return invalid();
@@ -231,7 +242,7 @@ pub(super) fn command(
     if path != START
         && matches!(
             action,
-            OwnerAction::RegisterPasskey | OwnerAction::RemovePasskey
+            OwnerAction::RegisterPasskey | OwnerAction::RemovePasskey | OwnerAction::DeletePasskey
         )
     {
         return invalid();
@@ -288,16 +299,26 @@ pub(super) fn command(
         Request(crate::policy::RequestId),
     }
     let target = match action {
-        OwnerAction::ChangeGrant => path
-            .strip_prefix("/api/v1/owner/grants/")
-            .and_then(|s| s.strip_suffix("/revoke"))
-            .and_then(crate::policy::GrantId::parse)
-            .map(Target::Grant),
-        OwnerAction::ConfirmRequest | OwnerAction::DenyRequest | OwnerAction::StopRoute => {
+        OwnerAction::ChangeGrant | OwnerAction::DeleteGrant => {
+            let suffix = if action == OwnerAction::ChangeGrant {
+                "/revoke"
+            } else {
+                "/delete"
+            };
+            path.strip_prefix("/api/v1/owner/grants/")
+                .and_then(|s| s.strip_suffix(suffix))
+                .and_then(crate::policy::GrantId::parse)
+                .map(Target::Grant)
+        }
+        OwnerAction::ConfirmRequest
+        | OwnerAction::DenyRequest
+        | OwnerAction::StopRoute
+        | OwnerAction::DeleteRequest => {
             let suffix = match action {
                 OwnerAction::ConfirmRequest => "/confirm",
                 OwnerAction::DenyRequest => "/deny",
                 OwnerAction::StopRoute => "/stop",
+                OwnerAction::DeleteRequest => "/delete",
                 _ => return invalid(),
             };
             path.strip_prefix("/api/v1/owner/route-requests/")
@@ -305,11 +326,14 @@ pub(super) fn command(
                 .and_then(crate::policy::RequestId::parse)
                 .map(Target::Request)
         }
-        OwnerAction::ApproveEnrollment | OwnerAction::RevokeEnrollment => {
-            let suffix = if action == OwnerAction::ApproveEnrollment {
-                "/approve"
-            } else {
-                "/revoke"
+        OwnerAction::ApproveEnrollment
+        | OwnerAction::RevokeEnrollment
+        | OwnerAction::DeleteEnrollment => {
+            let suffix = match action {
+                OwnerAction::ApproveEnrollment => "/approve",
+                OwnerAction::RevokeEnrollment => "/revoke",
+                OwnerAction::DeleteEnrollment => "/delete",
+                _ => return invalid(),
             };
             path.strip_prefix("/api/v1/owner/enrollments/")
                 .and_then(|s| s.strip_suffix(suffix))
@@ -339,6 +363,12 @@ pub(super) fn command(
     }
     let id = match target {
         Target::Grant(id) => {
+            if action == OwnerAction::DeleteGrant {
+                return match store.delete_grant(proof, &id, now) {
+                    Ok(()) => reply(200, json!({"ok":true})),
+                    Err(error) => policy_error(error),
+                };
+            }
             let result = store.revoke_grant(proof, &id, now);
             if result.is_ok() {
                 crate::api::server::record(crate::api::server::Event::GrantRevoked);
@@ -366,11 +396,21 @@ pub(super) fn command(
                     Ok(request) => reply(200, render_route_request(&request)),
                     Err(error) => policy_error(error),
                 },
+                OwnerAction::DeleteRequest => match store.delete_route_request(proof, &id, now) {
+                    Ok(()) => reply(200, json!({"ok":true})),
+                    Err(error) => policy_error(error),
+                },
                 _ => invalid(),
             };
         }
         Target::Enrollment(id) => id,
     };
+    if action == OwnerAction::DeleteEnrollment {
+        return match store.delete_enrollment(proof, &id, now) {
+            Ok(()) => reply(200, json!({"ok":true})),
+            Err(error) => policy_error(error),
+        };
+    }
     let result = if let Some(terms) = trusted_http {
         store.approve_trusted_http(
             proof,

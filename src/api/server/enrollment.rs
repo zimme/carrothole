@@ -204,5 +204,5 @@ pub(super) fn render(view: &crate::store::EnrollmentView) -> Value {
     };
     json!({"id":view.id.to_string(),"devicePublicKey":hex(view.device.as_bytes()),"label":view.label,
     "verificationPhrase":view.phrase.as_str(),"status":status,"createdAt":view.created_at,
-    "expiresAt":expires_at,"revision":view.revision})
+    "expiresAt":expires_at,"revision":view.revision,"archivedAt":view.archived_at})
 }

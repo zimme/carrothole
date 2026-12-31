@@ -516,6 +516,27 @@ button:disabled {
 .approval-actions {
   justify-content: flex-end;
 }
+.archived-section {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+.archived-section > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 0;
+}
+.archived-hint {
+  margin: 6px 0 10px;
+}
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
 .approval-add-scope {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

@@ -55,12 +55,12 @@ const PRUNE_ENDED_REQUESTS: &str = "DELETE FROM route_requests WHERE id IN (
 
 const GRANT_COLUMNS: &str = "id, enrollment, revision, status, protocol, hostname, port_low,
      port_high, consent, private_network, persistent, max_lifetime, quota, created_at,
-     expires_at, dynamic_http";
+     expires_at, dynamic_http, archived_at";
 
 const REQUEST_COLUMNS: &str = "r.id, r.digest, r.enrollment, r.grant_id, r.operation, r.intent,
      r.policy_revision, r.protocol, r.hostname, r.public_port, r.scheme, r.address, r.port,
      r.server_name, r.trust_root, r.private_network, r.persistent, r.lifetime, r.status,
-     r.created_at, r.confirm_by, r.expires_at, r.denied";
+     r.created_at, r.confirm_by, r.expires_at, r.denied, r.archived_at";
 
 const OPEN: &str = "('awaiting', 'approved')";
 
@@ -116,6 +116,7 @@ impl Enrollment {
             status: EnrollmentStatus::Active,
             created_at: self.created_at,
             revision: self.revision,
+            archived_at: None,
         })
     }
 }
@@ -200,7 +201,8 @@ fn advance(conn: &Connection, enrollment: &EnrollmentId) -> Result<(), PolicyErr
 /// end what time has ended, and purge past retention. Purges are measured from the
 /// previous high-water mark, never from a reading that just jumped ahead.
 /// Terminal states never come back, so a clock that moves backwards revives nothing.
-pub(crate) fn begin(conn: &Connection, now: i64) -> Result<(), PolicyError> {
+/// Returns the retention clock basis (`min(prev_high, now)` or `now` on first write).
+pub(crate) fn begin(conn: &Connection, now: i64) -> Result<i64, PolicyError> {
     let high: Option<i64> = conn
         .query_row("SELECT high_water FROM policy_clock", [], |r| r.get(0))
         .optional()?;
@@ -233,7 +235,7 @@ pub(crate) fn begin(conn: &Connection, now: i64) -> Result<(), PolicyError> {
         [cutoff],
     )?;
     conn.execute("DELETE FROM policy_audit WHERE at < ?1", [cutoff])?;
-    Ok(())
+    Ok(basis)
 }
 
 /// End what time has ended. Idempotent.
@@ -271,8 +273,8 @@ fn current_authorization(
             |r| {
                 Ok((
                     RawRequest::read(r)?,
-                    r.get::<_, i64>(23)?,
                     r.get::<_, i64>(24)?,
+                    r.get::<_, i64>(25)?,
                 ))
             },
         )
@@ -514,6 +516,7 @@ mod tests {
                     created_at: NOW,
                     confirm_by: None,
                     expires_at: NOW + 600,
+                    archived_at: None,
                 };
                 view.digest = view.compute_digest();
                 insert_request(conn, &view, &ObjectDigest([6; 32]))?;

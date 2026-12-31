@@ -2043,7 +2043,7 @@ fn schema_enforces_terminal_states_and_immutable_terms() {
     );
     rejected(
         conn.execute("DELETE FROM grants WHERE id = ?1", [id(live.id.as_bytes())]),
-        "grants are ended, never deleted",
+        "only archived ended grants may be deleted",
     );
     rejected(
         conn.execute(
@@ -2081,7 +2081,7 @@ fn schema_enforces_terminal_states_and_immutable_terms() {
                  grant_id, zeroblob(16), intent, policy_revision, protocol, hostname,
                  public_port, scheme, address, port, server_name, trust_root,
                  private_network, persistent, lifetime, 'approved', created_at, confirm_by,
-                 expires_at, 0 FROM route_requests WHERE id = ?1",
+                 expires_at, 0, NULL FROM route_requests WHERE id = ?1",
             [id(revoked.id.as_bytes())],
         ),
         "route requests require an active grant",
@@ -2129,7 +2129,7 @@ fn policy_survives_restart() {
     host.revoke_grant(&device, &ssh, NOW);
 
     host.restart();
-    assert_eq!(host.store().schema_version(), Ok(9));
+    assert_eq!(host.store().schema_version(), Ok(10));
     // Unchanged except for the enrollment revision it was read at.
     let reread = host.authorization(&web.id, NOW + 1).unwrap();
     assert_eq!(reread.policy_revision(), 4);
@@ -2194,7 +2194,7 @@ fn a_version_two_database_upgrades_with_zero_revisions() {
         .unwrap();
     }
     let store = Store::open(&path, &host, BUSY).unwrap();
-    assert_eq!(store.schema_version(), Ok(9));
+    assert_eq!(store.schema_version(), Ok(10));
     drop(store);
     let revision: i64 = raw(&path)
         .query_row("SELECT revision FROM enrollments", [], |r| r.get(0))
@@ -2763,7 +2763,7 @@ fn schema_enforces_limits_protocols_and_unique_open_bindings() {
                  coalesce(?2, grant_id), randomblob(16), intent, policy_revision, protocol,
                  hostname, coalesce(?3, public_port), scheme, address, port, server_name,
                  trust_root, private_network, persistent, lifetime, status, created_at,
-                 confirm_by, expires_at, 0 FROM route_requests WHERE id = ?1",
+                 confirm_by, expires_at, 0, NULL FROM route_requests WHERE id = ?1",
             rusqlite::params![id.as_bytes().as_slice(), grant, public_port],
         )
     };
@@ -4012,4 +4012,186 @@ fn stop_route_requires_exact_authorization_and_releases_without_violating_trigge
         )
         .unwrap();
     assert_eq!(denied_flag, 0);
+}
+
+#[test]
+fn archive_remove_and_retention_purge_preserve_revoked_ledgers() {
+    let mut host = Host::new("archive_purge");
+    let device = host.active_device(1);
+    let grant = host
+        .grant(&device, &http_grant("app.example.com", Consent::Confirm))
+        .unwrap();
+    let req_view = host
+        .request(&device, 1, http_route(Some("app.example.com"), 8080), NOW)
+        .unwrap();
+    let rev = host.revision(&device.enrollment);
+    let deny_cmd = host.command(OwnerAction::DenyRequest, req_view.digest, rev, NOW + 1);
+    let denied = host
+        .store()
+        .deny_route(deny_cmd, &req_view.id, NOW + 1)
+        .unwrap();
+
+    // Unarchived ended grant and request cannot be deleted via SQL trigger.
+    let db_path = host.database();
+    host.state = None;
+    let conn = raw(&db_path);
+    rejected(
+        conn.execute(
+            "UPDATE enrollments SET archived_at = ?1 WHERE id = ?2",
+            rusqlite::params![NOW as i64, device.enrollment.as_bytes().as_slice()],
+        ),
+        "only revoked enrollments may be archived",
+    );
+    rejected(
+        conn.execute(
+            "UPDATE grants SET archived_at = ?1 WHERE id = ?2",
+            rusqlite::params![NOW as i64, grant.id.as_bytes().as_slice()],
+        ),
+        "only ended grants may be archived",
+    );
+    // Revoke the device (cascades to grant), archive its grant & request & enrollment, then purge.
+    conn.execute(
+        "UPDATE enrollments SET status = 'revoked', revision = revision + 1 WHERE id = ?1",
+        [device.enrollment.as_bytes().as_slice()],
+    )
+    .unwrap();
+    rejected(
+        conn.execute(
+            "DELETE FROM enrollments WHERE id = ?1",
+            [device.enrollment.as_bytes().as_slice()],
+        ),
+        "only pending or archived revoked enrollments may be deleted",
+    );
+    rejected(
+        conn.execute(
+            "DELETE FROM grants WHERE id = ?1",
+            [grant.id.as_bytes().as_slice()],
+        ),
+        "only archived ended grants may be deleted",
+    );
+    // Archive ended request, grant, and revoked enrollment at NOW + 10.
+    let arch_at = (NOW + 10) as i64;
+    conn.execute(
+        "UPDATE route_requests SET archived_at = ?1 WHERE id = ?2",
+        rusqlite::params![arch_at, denied.id.as_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE grants SET archived_at = ?1 WHERE id = ?2",
+        rusqlite::params![arch_at, grant.id.as_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE enrollments SET archived_at = ?1 WHERE id = ?2",
+        rusqlite::params![arch_at, device.enrollment.as_bytes().as_slice()],
+    )
+    .unwrap();
+    // Seed a revoked passkey and verify revoked_owner_credentials blocks re-insertion after purge.
+    let cred_id = vec![0x77u8; 24];
+    let cred_pk = [0x88u8; 32];
+    conn.execute(
+        "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at)
+         VALUES (?1, -8, ?2, 0, 'active', ?3)",
+        rusqlite::params![cred_id.as_slice(), cred_pk.as_slice(), NOW as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE owner_credentials SET status = 'revoked', revoked_at = ?2 WHERE id = ?1",
+        rusqlite::params![cred_id.as_slice(), arch_at],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE owner_credentials SET archived_at = ?2 WHERE id = ?1",
+        rusqlite::params![cred_id.as_slice(), arch_at],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Reopen host and sweep: before retention deadline nothing is purged; after deadline all archived rows vanish.
+    host.restart();
+    // Clear disconnect work so enrollment is eligible for purge.
+    for work in host.store().policy_work().unwrap() {
+        host.store().complete_policy_work(work.seq).unwrap();
+    }
+    let retention = 30 * 86_400;
+    // Step clock within MAX_CLOCK_JUMP (30d) so the retention sweep is accepted.
+    host.store()
+        .sweep_policy_with_archive_retention(NOW + 10 + 15 * 86_400, Some(retention))
+        .unwrap();
+    host.store()
+        .sweep_policy_with_archive_retention(NOW + 10 + retention - 1, Some(retention))
+        .unwrap();
+    host.state = None;
+    let conn = raw(&db_path);
+    let still_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM enrollments WHERE id = ?1)",
+            [device.enrollment.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(still_exists);
+    drop(conn);
+
+    host.restart();
+    // Advance high_water to NOW + 10 + retention so retention basis reaches the deadline.
+    host.store()
+        .sweep_policy_with_archive_retention(NOW + 10 + retention, Some(retention))
+        .unwrap();
+    host.store()
+        .sweep_policy_with_archive_retention(NOW + 10 + retention + 1, Some(retention))
+        .unwrap();
+    host.state = None;
+    let conn = raw(&db_path);
+    for table in [
+        "enrollments",
+        "grants",
+        "route_requests",
+        "owner_credentials",
+    ] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "expected {table} to be purged after retention");
+    }
+    // Append-only revocation ledgers remain intact and block re-enrollment / re-registration.
+    let rk: i64 = conn
+        .query_row("SELECT COUNT(*) FROM revoked_keys", [], |r| r.get(0))
+        .unwrap();
+    let roc: i64 = conn
+        .query_row("SELECT COUNT(*) FROM revoked_owner_credentials", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rk, 1);
+    assert_eq!(roc, 1);
+    rejected(
+        conn.execute(
+            "INSERT INTO owner_credentials (id, algorithm, public_key, sign_count, status, created_at)
+             VALUES (?1, -8, ?2, 0, 'active', ?3)",
+            rusqlite::params![cred_id.as_slice(), cred_pk.as_slice(), (NOW + 20) as i64],
+        ),
+        "credential is revoked",
+    );
+    drop(conn);
+
+    host.restart();
+    let dev_key = HostIdentity::from_seed(&zeroize::Zeroizing::new([1; SEED_LEN])).unwrap();
+    let host_key = host.host_key();
+    let retry_now = NOW + 10 + retention;
+    let msg = enrollment_request_message(&host_key, &dev_key.public_key(), "laptop", retry_now);
+    let retry_req = VerifiedEnrollmentRequest::verify(
+        &host_key,
+        dev_key.public_key().as_bytes(),
+        "laptop",
+        retry_now,
+        &dev_key.sign(&msg),
+        retry_now,
+    )
+    .unwrap();
+    assert_eq!(
+        host.store()
+            .request_enrollment(&retry_req, retry_now, &mut Constant(9)),
+        Err(carrothole::store::EnrollmentError::Revoked)
+    );
 }

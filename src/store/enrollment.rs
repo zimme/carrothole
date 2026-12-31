@@ -53,6 +53,7 @@ pub struct EnrollmentView {
     pub status: EnrollmentStatus,
     pub created_at: u64,
     pub revision: u64,
+    pub archived_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,6 +106,7 @@ struct Row {
     created_at: i64,
     expires_at: Option<i64>,
     revision: i64,
+    archived_at: Option<i64>,
 }
 
 impl Store {
@@ -140,7 +142,7 @@ impl Store {
             )?;
             let existing = conn
                 .query_row(
-                    "SELECT id, label, status, created_at, expires_at, revision FROM enrollments
+                    "SELECT id, label, status, created_at, expires_at, revision, archived_at FROM enrollments
                      WHERE public_key = ?1",
                     [request.device.as_bytes().as_slice()],
                     read_row,
@@ -153,6 +155,14 @@ impl Store {
                     _ if row.label != request.label => Err(EnrollmentError::Conflict),
                     _ => view(&host, request.device.clone(), row, now).map(|v| (v, false)),
                 };
+            }
+            let key_revoked: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM revoked_keys WHERE public_key = ?1)",
+                [request.device.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if key_revoked {
+                return Err(EnrollmentError::Revoked);
             }
             let pending: u32 = conn.query_row(
                 "SELECT count(*) FROM enrollments WHERE status = 'pending'",
@@ -187,6 +197,7 @@ impl Store {
                 created_at: now_sql,
                 expires_at: Some(expires_at),
                 revision: 0,
+                archived_at: None,
             };
             view(&host, request.device.clone(), row, now).map(|v| (v, true))
         })
@@ -231,11 +242,11 @@ impl Store {
         if now >= session.expires_at() {
             return Err(EnrollmentError::NotFound);
         }
-        let mut statement=self.reader().prepare("SELECT id,label,status,created_at,expires_at,revision,public_key FROM enrollments ORDER BY created_at DESC,id LIMIT ?1")?;
+        let mut statement=self.reader().prepare("SELECT id,label,status,created_at,expires_at,revision,archived_at,public_key FROM enrollments ORDER BY created_at DESC,id LIMIT ?1")?;
         let mut rows = statement.query([limit as i64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
-            let device = PublicKey::from_slice(&row.get::<_, Vec<u8>>(6)?)
+            let device = PublicKey::from_slice(&row.get::<_, Vec<u8>>(7)?)
                 .map_err(|_| StoreError::Database)?;
             result.push(view(&self.host, device, read_row(row)?, now)?);
         }
@@ -311,10 +322,10 @@ impl Store {
 fn find(conn: &Connection, id: &EnrollmentId) -> Result<(PublicKey, Row), EnrollmentError> {
     let found = conn
         .query_row(
-            "SELECT id, label, status, created_at, expires_at, revision, public_key FROM enrollments
+            "SELECT id, label, status, created_at, expires_at, revision, archived_at, public_key FROM enrollments
              WHERE id = ?1",
             [id.as_bytes().as_slice()],
-            |r| Ok((read_row(r)?, r.get::<_, Vec<u8>>(6)?)),
+            |r| Ok((read_row(r)?, r.get::<_, Vec<u8>>(7)?)),
         )
         .optional()?;
     let (row, key) = found.ok_or(EnrollmentError::NotFound)?;
@@ -330,6 +341,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         created_at: r.get(3)?,
         expires_at: r.get(4)?,
         revision: r.get(5)?,
+        archived_at: r.get(6)?,
     })
 }
 
@@ -361,6 +373,10 @@ fn view(
         device,
         status,
         created_at: u64::try_from(row.created_at).map_err(|_| corrupt())?,
+        archived_at: row
+            .archived_at
+            .map(|t| u64::try_from(t).map_err(|_| corrupt()))
+            .transpose()?,
     })
 }
 

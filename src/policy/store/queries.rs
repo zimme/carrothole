@@ -19,8 +19,31 @@ impl Store {
     /// startup): ends what time has ended, queues cleanup for expired approved routes
     /// and purges past retention. Subject to the same clock rule as every write.
     pub fn sweep_policy(&mut self, now: u64) -> Result<(), PolicyError> {
+        self.sweep_policy_with_archive_retention(now, None)
+    }
+
+    /// Periodic sweep with optional automatic archive retention purge (seconds).
+    /// Revoked keys and revoked owner credentials remain permanently blocked in
+    /// their append-only ledgers after archived rows are purged.
+    pub fn sweep_policy_with_archive_retention(
+        &mut self,
+        now: u64,
+        archive_retention_secs: Option<u64>,
+    ) -> Result<(), PolicyError> {
         let now_sql = sql_time(now)?;
-        self.transaction(|tx| begin(tx.connection(), now_sql))
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            let basis = begin(conn, now_sql)?;
+            if let Some(retention) = archive_retention_secs
+                && retention > 0
+                && let Ok(retention_i64) = i64::try_from(retention)
+                && basis >= retention_i64
+            {
+                let archive_cutoff = basis - retention_i64;
+                purge_expired_archives(conn, archive_cutoff)?;
+            }
+            Ok(())
+        })
     }
 
     /// Owner confirmation that the trusted clock really moved ahead (for example after
@@ -63,12 +86,13 @@ impl Store {
         Ok(load_enrollment(self.reader(), id)?.revision)
     }
 
-    /// A browser session may list the current grants only. Do not materialize
-    /// the device's unbounded history of expired or revoked grants.
-    pub(crate) fn dashboard_grants(
+    /// A browser session may list current active grants, and optionally recent ended
+    /// or archived grants when requested by the access drawer.
+    pub(crate) fn dashboard_grants_with_ended(
         &self,
         session: &crate::owner::ReadSession,
         enrollment: &EnrollmentId,
+        include_ended: bool,
         now: u64,
     ) -> Result<Vec<GrantView>, PolicyError> {
         if now >= session.expires_at() {
@@ -76,15 +100,37 @@ impl Store {
         }
         let conn = self.reader();
         load_enrollment(conn, enrollment)?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {GRANT_COLUMNS} FROM grants WHERE enrollment = ?1 AND status = 'active'
-             AND expires_at > ?2 ORDER BY created_at, id LIMIT ?3"
-        ))?;
-        let rows = statement.query_map(
-            params![enrollment.as_bytes().as_slice(), sql_time(now)?, MAX_GRANTS],
-            RawGrant::read,
-        )?;
-        rows.map(|row| row?.view()).collect()
+        let now_sql = sql_time(now)?;
+        let mut views = {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM grants WHERE enrollment = ?1 AND status = 'active'
+                 AND expires_at > ?2 ORDER BY created_at, id LIMIT ?3"
+            ))?;
+            let rows = statement.query_map(
+                params![enrollment.as_bytes().as_slice(), now_sql, MAX_GRANTS],
+                RawGrant::read,
+            )?;
+            rows.map(|row| row?.view()).collect::<Result<Vec<_>, _>>()?
+        };
+        if include_ended {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM grants WHERE enrollment = ?1
+                 AND (status <> 'active' OR expires_at <= ?2)
+                 ORDER BY COALESCE(archived_at, created_at) DESC, id DESC LIMIT ?3"
+            ))?;
+            let rows = statement.query_map(
+                params![enrollment.as_bytes().as_slice(), now_sql, MAX_GRANTS * 2],
+                RawGrant::read,
+            )?;
+            for row in rows {
+                let mut view = row?.view()?;
+                if view.status == GrantStatus::Active && now >= view.spec.expires_at {
+                    view.status = GrantStatus::Expired;
+                }
+                views.push(view);
+            }
+        }
+        Ok(views)
     }
 
     /// Every grant of an enrollment, oldest first. Grants past their expiry show as
@@ -222,4 +268,85 @@ impl Store {
             Ok(())
         })
     }
+}
+
+fn purge_expired_archives(conn: &rusqlite::Connection, cutoff: i64) -> Result<(), PolicyError> {
+    conn.execute(
+        "DELETE FROM route_requests
+         WHERE status IN ('expired', 'revoked', 'released')
+           AND archived_at IS NOT NULL AND archived_at <= ?1
+           AND id NOT IN (SELECT request FROM policy_work WHERE kind = 'cleanup')
+           AND id NOT IN (SELECT request FROM route_reservations)",
+        [cutoff],
+    )?;
+
+    let grant_ids: Vec<[u8; 16]> = {
+        let mut stmt = conn.prepare(
+            "SELECT g.id FROM grants g
+             WHERE g.status <> 'active'
+               AND g.archived_at IS NOT NULL AND g.archived_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM route_requests r
+                   WHERE r.grant_id = g.id AND r.status IN ('awaiting', 'approved')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM policy_work pw
+                   JOIN route_requests r ON r.id = pw.request
+                   WHERE r.grant_id = g.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM route_reservations res
+                   JOIN route_requests r ON r.id = res.request
+                   WHERE r.grant_id = g.id
+               )",
+        )?;
+        stmt.query_map([cutoff], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for grant_id in grant_ids {
+        conn.execute(
+            "DELETE FROM route_requests WHERE grant_id = ?1",
+            [grant_id.as_slice()],
+        )?;
+        conn.execute("DELETE FROM grants WHERE id = ?1", [grant_id.as_slice()])?;
+    }
+
+    let enr_ids: Vec<[u8; 16]> = {
+        let mut stmt = conn.prepare(
+            "SELECT e.id FROM enrollments e
+             WHERE e.status = 'revoked'
+               AND e.archived_at IS NOT NULL AND e.archived_at <= ?1
+               AND EXISTS (SELECT 1 FROM revoked_keys rk WHERE rk.public_key = e.public_key)
+               AND NOT EXISTS (SELECT 1 FROM policy_work pw WHERE pw.enrollment = e.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM route_reservations res
+                   JOIN route_requests r ON r.id = res.request
+                   WHERE r.enrollment = e.id
+               )",
+        )?;
+        stmt.query_map([cutoff], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for enr_id in enr_ids {
+        conn.execute(
+            "DELETE FROM route_requests WHERE enrollment = ?1",
+            [enr_id.as_slice()],
+        )?;
+        conn.execute(
+            "DELETE FROM grants WHERE enrollment = ?1",
+            [enr_id.as_slice()],
+        )?;
+        conn.execute("DELETE FROM enrollments WHERE id = ?1", [enr_id.as_slice()])?;
+    }
+
+    conn.execute(
+        "DELETE FROM owner_credentials
+         WHERE status = 'revoked'
+           AND archived_at IS NOT NULL AND archived_at <= ?1
+           AND EXISTS (
+               SELECT 1 FROM revoked_owner_credentials rc WHERE rc.id = owner_credentials.id
+           )",
+        [cutoff],
+    )?;
+    Ok(())
 }

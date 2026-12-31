@@ -1,6 +1,6 @@
 use super::requests::grant_refusal;
 use super::{
-    GRANT_COLUMNS, OPEN, advance, authorize, begin, corrupt, from_sql, load_enrollment,
+    GRANT_COLUMNS, OPEN, advance, audit, authorize, begin, corrupt, from_sql, load_enrollment,
     owner_audit, sql_count, sql_time,
 };
 use crate::Consent;
@@ -403,6 +403,7 @@ pub(super) struct RawGrant {
     created_at: i64,
     expires_at: i64,
     dynamic_http: bool,
+    archived_at: Option<i64>,
 }
 
 impl RawGrant {
@@ -424,6 +425,7 @@ impl RawGrant {
             created_at: r.get(13)?,
             expires_at: r.get(14)?,
             dynamic_http: r.get(15)?,
+            archived_at: r.get(16)?,
         })
     }
 
@@ -477,6 +479,7 @@ impl RawGrant {
             },
             spec,
             created_at: from_sql(self.created_at)?,
+            archived_at: self.archived_at.map(from_sql).transpose()?,
         })
     }
 }
@@ -490,6 +493,239 @@ pub(super) fn load_grant(conn: &Connection, id: &GrantId) -> Result<GrantView, P
     .optional()?
     .ok_or(PolicyError::NotFound)?
     .view()
+}
+
+impl Store {
+    /// Session-authenticated archive/unarchive for an already-revoked enrollment.
+    pub fn set_enrollment_archived(
+        &mut self,
+        session: &crate::owner::WriteSession,
+        id: &EnrollmentId,
+        archived: bool,
+        now: u64,
+    ) -> Result<crate::store::EnrollmentView, PolicyError> {
+        if now >= session.expires_at() {
+            return Err(PolicyError::NotFound);
+        }
+        let now_sql = sql_time(now)?;
+        let host = self.host_key().clone();
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            let e = load_enrollment(conn, id)?;
+            if e.status != "revoked" {
+                return Err(PolicyError::NotActive);
+            }
+            let archived_at = archived.then_some(now_sql);
+            conn.execute(
+                "UPDATE enrollments SET archived_at = ?1 WHERE id = ?2 AND status = 'revoked'",
+                params![archived_at, id.as_bytes().as_slice()],
+            )?;
+            let event = if archived {
+                "enrollment-archived"
+            } else {
+                "enrollment-unarchived"
+            };
+            audit(
+                conn,
+                now,
+                event,
+                "passkey",
+                id,
+                Some(&e.digest(&host)),
+                e.revision,
+            )?;
+            Ok(crate::store::EnrollmentView {
+                id: e.id,
+                label: e.label,
+                device: e.device.clone(),
+                phrase: crate::identity::verification_phrase(&host, &e.device),
+                status: crate::store::EnrollmentStatus::Revoked,
+                created_at: e.created_at,
+                revision: e.revision,
+                archived_at: archived.then_some(now),
+            })
+        })
+    }
+
+    /// Passkey-signed permanent removal of an archived, revoked enrollment.
+    /// `revoked_keys` stays append-only so the device key remains permanently blocked.
+    pub fn delete_enrollment(
+        &mut self,
+        command: VerifiedOwnerCommand,
+        id: &EnrollmentId,
+        now: u64,
+    ) -> Result<(), PolicyError> {
+        let now_sql = sql_time(now)?;
+        let host = self.host_key().clone();
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            begin(conn, now_sql)?;
+            let e = load_enrollment(conn, id)?;
+            let subject = e.digest(&host);
+            authorize(
+                tx,
+                &command,
+                OwnerAction::DeleteEnrollment,
+                &subject,
+                e.revision,
+            )?;
+            if e.status != "revoked" {
+                return Err(PolicyError::NotActive);
+            }
+            let archived_at: Option<i64> = conn.query_row(
+                "SELECT archived_at FROM enrollments WHERE id = ?1",
+                [id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if archived_at.is_none() {
+                return Err(PolicyError::NotActive);
+            }
+            let blocked: bool = conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM policy_work WHERE enrollment = ?1
+                 ) OR EXISTS (
+                    SELECT 1 FROM route_reservations res
+                    JOIN route_requests r ON r.id = res.request
+                    WHERE r.enrollment = ?1
+                 )",
+                [id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if blocked {
+                return Err(PolicyError::NotActive);
+            }
+            conn.execute(
+                "DELETE FROM route_requests WHERE enrollment = ?1",
+                [id.as_bytes().as_slice()],
+            )?;
+            conn.execute(
+                "DELETE FROM grants WHERE enrollment = ?1",
+                [id.as_bytes().as_slice()],
+            )?;
+            conn.execute(
+                "DELETE FROM enrollments WHERE id = ?1",
+                [id.as_bytes().as_slice()],
+            )?;
+            owner_audit(
+                conn,
+                now,
+                "enrollment-deleted",
+                &command,
+                id,
+                Some(&subject),
+                e.revision,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Session-authenticated archive/unarchive for an ended (revoked or expired) grant.
+    pub fn set_grant_archived(
+        &mut self,
+        session: &crate::owner::WriteSession,
+        id: &GrantId,
+        archived: bool,
+        now: u64,
+    ) -> Result<GrantView, PolicyError> {
+        if now >= session.expires_at() {
+            return Err(PolicyError::NotFound);
+        }
+        let now_sql = sql_time(now)?;
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            begin(conn, now_sql)?;
+            let view = load_grant(conn, id)?;
+            if view.status == GrantStatus::Active {
+                return Err(PolicyError::NotActive);
+            }
+            let archived_at = archived.then_some(now_sql);
+            conn.execute(
+                "UPDATE grants SET archived_at = ?1 WHERE id = ?2 AND status <> 'active'",
+                params![archived_at, id.as_bytes().as_slice()],
+            )?;
+            let e = load_enrollment(conn, &view.enrollment)?;
+            let event = if archived {
+                "grant-archived"
+            } else {
+                "grant-unarchived"
+            };
+            audit(
+                conn,
+                now,
+                event,
+                "passkey",
+                &view.enrollment,
+                Some(&view.digest),
+                e.revision,
+            )?;
+            load_grant(conn, id)
+        })
+    }
+
+    /// Passkey-signed permanent removal of an archived, ended grant.
+    pub fn delete_grant(
+        &mut self,
+        command: VerifiedOwnerCommand,
+        id: &GrantId,
+        now: u64,
+    ) -> Result<(), PolicyError> {
+        let now_sql = sql_time(now)?;
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            begin(conn, now_sql)?;
+            let view = load_grant(conn, id)?;
+            let e = load_enrollment(conn, &view.enrollment)?;
+            authorize(
+                tx,
+                &command,
+                OwnerAction::DeleteGrant,
+                &view.digest,
+                e.revision,
+            )?;
+            if view.status == GrantStatus::Active || view.archived_at.is_none() {
+                return Err(PolicyError::NotActive);
+            }
+            let blocked: bool = conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM route_requests
+                    WHERE grant_id = ?1 AND status IN ('awaiting', 'approved')
+                 ) OR EXISTS (
+                    SELECT 1 FROM policy_work pw
+                    JOIN route_requests r ON r.id = pw.request
+                    WHERE r.grant_id = ?1
+                 ) OR EXISTS (
+                    SELECT 1 FROM route_reservations res
+                    JOIN route_requests r ON r.id = res.request
+                    WHERE r.grant_id = ?1
+                 )",
+                [id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if blocked {
+                return Err(PolicyError::NotActive);
+            }
+            conn.execute(
+                "DELETE FROM route_requests WHERE grant_id = ?1",
+                [id.as_bytes().as_slice()],
+            )?;
+            conn.execute(
+                "DELETE FROM grants WHERE id = ?1",
+                [id.as_bytes().as_slice()],
+            )?;
+            let revision = e.revision + 1;
+            advance(conn, &view.enrollment)?;
+            owner_audit(
+                conn,
+                now,
+                "grant-deleted",
+                &command,
+                &view.enrollment,
+                Some(&view.digest),
+                revision,
+            )?;
+            Ok(())
+        })
+    }
 }
 
 pub(super) fn active_grants(

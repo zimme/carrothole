@@ -298,23 +298,24 @@ export function createGrantListLoader(request, publish) {
       publish({ ...empty(enrollmentId), loading: true });
       try {
         const grants = await request(
-          `/owner/enrollments/${encodeURIComponent(enrollmentId)}/grants`,
+          `/owner/enrollments/${encodeURIComponent(enrollmentId)}/grants?includeEnded=true`,
         );
         if (current !== generation) return;
         if (
           !Array.isArray(grants) ||
           grants.some((grant) =>
-            grant.enrollmentId !== enrollmentId || grant.status !== "active"
+            grant.enrollmentId !== enrollmentId ||
+            !["active", "expired", "revoked"].includes(grant.status)
           )
         ) {
-          throw Error("Host returned an invalid active grant list.");
+          throw Error("Host returned an invalid grant list.");
         }
         publish({ enrollmentId, grants, loading: false, error: "" });
       } catch (error) {
         if (current !== generation) return;
         publish({
           ...empty(enrollmentId),
-          error: (error instanceof Error && error.message) || "Could not load active grants.",
+          error: (error instanceof Error && error.message) || "Could not load grants.",
         });
       }
     },
@@ -364,5 +365,137 @@ export async function removePasskey(credentialId, digest, revision, { request, g
       method: "POST",
       body: JSON.stringify(authorization),
     },
+  );
+}
+
+/**
+ * Archive or unarchive a revoked device (session auth).
+ * @param {string} enrollmentId
+ * @param {boolean} archived
+ * @param {{ request: import('./types').RequestFn }} actions
+ */
+export async function archiveEnrollment(enrollmentId, archived, { request }) {
+  return await request(
+    `/owner/enrollments/${encodeURIComponent(enrollmentId)}/archive`,
+    { method: "POST", body: JSON.stringify({ archived }) },
+  );
+}
+
+/**
+ * Archive or unarchive an ended grant (session auth).
+ * @param {string} grantId
+ * @param {boolean} archived
+ * @param {{ request: import('./types').RequestFn }} actions
+ */
+export async function archiveGrant(grantId, archived, { request }) {
+  return await request(
+    `/owner/grants/${encodeURIComponent(grantId)}/archive`,
+    { method: "POST", body: JSON.stringify({ archived }) },
+  );
+}
+
+/**
+ * Archive or unarchive an ended route request (session auth).
+ * @param {string} requestId
+ * @param {boolean} archived
+ * @param {{ request: import('./types').RequestFn }} actions
+ */
+export async function archiveRoute(requestId, archived, { request }) {
+  return await request(
+    `/owner/route-requests/${encodeURIComponent(requestId)}/archive`,
+    { method: "POST", body: JSON.stringify({ archived }) },
+  );
+}
+
+/**
+ * Archive or unarchive a revoked passkey (session auth).
+ * @param {string} credentialId
+ * @param {boolean} archived
+ * @param {{ request: import('./types').RequestFn }} actions
+ */
+export async function archivePasskey(credentialId, archived, { request }) {
+  return await request(
+    `/owner/passkeys/${encodeURIComponent(credentialId)}/archive`,
+    { method: "POST", body: JSON.stringify({ archived }) },
+  );
+}
+
+/**
+ * Permanently remove an archived revoked device (passkey-signed).
+ * @param {import('./types').Enrollment} enrollment
+ * @param {import('./types').OwnerActions} actions
+ */
+export async function deleteEnrollment(enrollment, { request, getAssertion }) {
+  return await signedDecision(
+    enrollment,
+    "enrollment.delete",
+    await digest(enrollment),
+    `/owner/enrollments/${encodeURIComponent(enrollment.id)}/delete`,
+    request,
+    getAssertion,
+  );
+}
+
+/**
+ * Permanently remove an archived ended grant (passkey-signed).
+ * @param {import('./types').Enrollment} enrollment
+ * @param {import('./types').Grant} grant
+ * @param {import('./types').OwnerActions} actions
+ */
+export async function deleteGrant(enrollment, grant, { request, getAssertion }) {
+  const subject = await grantDigest(enrollment.id, grant);
+  if (subject !== grant.digest) {
+    throw Error("Grant details changed. Refresh before removing.");
+  }
+  return await signedDecision(
+    enrollment,
+    "grant.delete",
+    subject,
+    `/owner/grants/${encodeURIComponent(grant.id)}/delete`,
+    request,
+    getAssertion,
+  );
+}
+
+/**
+ * Permanently remove an archived ended route request (passkey-signed).
+ * @param {import('./types').Enrollment} enrollment
+ * @param {import('./types').Route} route
+ * @param {import('./types').OwnerActions} actions
+ */
+export async function deleteRoute(enrollment, route, { request, getAssertion }) {
+  const subject = await routeDigest(route);
+  if (subject !== route.digest) {
+    throw Error("Route details changed. Refresh before removing.");
+  }
+  return await signedDecision(
+    enrollment,
+    "request.delete",
+    subject,
+    `/owner/route-requests/${encodeURIComponent(route.id)}/delete`,
+    request,
+    getAssertion,
+  );
+}
+
+/**
+ * Permanently remove an archived revoked passkey (passkey-signed).
+ * @param {string} credentialId
+ * @param {string} digest
+ * @param {number} revision
+ * @param {import('./types').OwnerActions} actions
+ */
+export async function deletePasskey(credentialId, digest, revision, { request, getAssertion }) {
+  const authorization = await runSignedCommand({
+    request,
+    getAssertion,
+    action: "passkey.delete",
+    subject: digest,
+    expectedRevision: revision,
+    mismatchMessage: "Mismatched passkey deletion challenge.",
+  });
+  return await request(
+    `/owner/passkeys/${encodeURIComponent(credentialId)}/delete`,
+    { method: "POST", body: JSON.stringify(authorization) },
   );
 }

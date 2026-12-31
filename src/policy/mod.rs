@@ -590,6 +590,7 @@ pub struct GrantView {
     pub status: GrantStatus,
     pub spec: GrantSpec,
     pub created_at: u64,
+    pub archived_at: Option<u64>,
 }
 
 /// Digest of a stored grant: distinct kind from creation, so a creation proof can
@@ -888,6 +889,7 @@ pub struct RouteRequestView {
     pub created_at: u64,
     pub confirm_by: Option<u64>,
     pub expires_at: u64,
+    pub archived_at: Option<u64>,
 }
 
 impl RouteRequestView {
@@ -1139,6 +1141,7 @@ mod tests {
             created_at: 1700000000,
             confirm_by: Some(1700000020),
             expires_at: 1700000060,
+            archived_at: None,
         };
         let actual = crate::identity::hex(&request.compute_digest().0);
         assert_eq!(

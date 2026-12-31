@@ -19,6 +19,7 @@ export type Enrollment = {
   devicePublicKey: string;
   createdAt: number;
   expiresAt: number | null;
+  archivedAt?: number | null;
 };
 
 export type Reservation = {
@@ -40,6 +41,7 @@ export type OverviewResponse = {
   reservations: Reservation[];
   truncated: boolean;
   events: { event: string; action?: string | null; at: number }[];
+  archiveRetentionDays?: number;
 };
 
 export type TelemetrySeriesBucket = {
@@ -120,10 +122,12 @@ export type ActivityPage = {
 export type PasskeySummary = {
   id: string;
   digest: string;
+  active?: boolean;
   createdAt: number;
   lastUsedAt: number | null;
   label?: string | null;
   aaguid?: string | null;
+  archivedAt?: number | null;
 };
 
 export type PasskeyListResponse = {
@@ -156,6 +160,7 @@ export type Grant = GrantTerms & {
   digest: string;
   revision: number;
   status: "active" | "expired" | "revoked";
+  archivedAt?: number | null;
 };
 
 export type Suggestions = { trustedHttpZone?: string | null; truncated?: boolean; http: string[]; tcp: number[]; udp: number[] };
@@ -188,6 +193,7 @@ export type Route = {
   status: "awaiting" | "approved" | "released" | "expired" | "revoked" | "denied";
   createdAt: number;
   operationId: string;
+  archivedAt?: number | null;
 };
 
 export type PasskeyOptions = {

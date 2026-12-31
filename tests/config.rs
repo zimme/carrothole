@@ -325,6 +325,30 @@ fn forward_client_ip_is_opt_in_and_strictly_boolean() {
 }
 
 #[test]
+fn archive_retention_days_defaults_to_30_and_validates_bounds() {
+    let mut env = host_env();
+    let cfg = host(&env).unwrap();
+    assert_eq!(cfg.archive_retention_days, DEFAULT_ARCHIVE_RETENTION_DAYS);
+    assert_eq!(cfg.archive_retention_seconds(), Some(30 * 86_400));
+    env.insert(ARCHIVE_RETENTION_DAYS, "0");
+    let cfg = host(&env).unwrap();
+    assert_eq!(cfg.archive_retention_days, 0);
+    assert_eq!(cfg.archive_retention_seconds(), None);
+    env.insert(ARCHIVE_RETENTION_DAYS, "3650");
+    assert_eq!(host(&env).unwrap().archive_retention_days, 3650);
+    for bad in ["3651", "-1", "01", "abc"] {
+        env.insert(ARCHIVE_RETENTION_DAYS, bad);
+        assert_eq!(
+            host(&env),
+            Err(ConfigError::Invalid(
+                ARCHIVE_RETENTION_DAYS,
+                Invalid::InvalidRetention
+            ))
+        );
+    }
+}
+
+#[test]
 fn every_defined_carrothole_constant_and_deployer_env_var_is_registered_in_keys() {
     use std::collections::BTreeSet;
 

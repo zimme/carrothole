@@ -51,30 +51,38 @@ impl Purpose {
 pub enum OwnerAction {
     ApproveEnrollment,
     RevokeEnrollment,
+    DeleteEnrollment,
     /// Create, change or revoke a durable grant (A04).
     ChangeGrant,
+    DeleteGrant,
     /// Confirm one exact pending route request (A04).
     ConfirmRequest,
     /// Deny one exact pending route request (A04).
     DenyRequest,
     /// Stop one open (awaiting or approved) route request (A04).
     StopRoute,
+    DeleteRequest,
     RegisterPasskey,
     RemovePasskey,
+    DeletePasskey,
     /// Offline-key recovery: revoke all passkeys and sessions.
     RecoverAccess,
 }
 
 impl OwnerAction {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::ApproveEnrollment,
         Self::RevokeEnrollment,
+        Self::DeleteEnrollment,
         Self::ChangeGrant,
+        Self::DeleteGrant,
         Self::ConfirmRequest,
         Self::DenyRequest,
         Self::StopRoute,
+        Self::DeleteRequest,
         Self::RegisterPasskey,
         Self::RemovePasskey,
+        Self::DeletePasskey,
         Self::RecoverAccess,
     ];
 
@@ -82,12 +90,16 @@ impl OwnerAction {
         match self {
             Self::ApproveEnrollment => "enrollment.approve",
             Self::RevokeEnrollment => "enrollment.revoke",
+            Self::DeleteEnrollment => "enrollment.delete",
             Self::ChangeGrant => "grant.change",
+            Self::DeleteGrant => "grant.delete",
             Self::ConfirmRequest => "request.confirm",
             Self::DenyRequest => "request.deny",
             Self::StopRoute => "route.stop",
+            Self::DeleteRequest => "request.delete",
             Self::RegisterPasskey => "passkey.register",
             Self::RemovePasskey => "passkey.remove",
+            Self::DeletePasskey => "passkey.delete",
             Self::RecoverAccess => "access.recover",
         }
     }

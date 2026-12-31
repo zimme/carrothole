@@ -1,8 +1,8 @@
 use super::grants::{active_grants, grants_conflict, load_grant, trusted_http_grant};
 use super::{
     Enrollment, MAX_PENDING_CLEANUP, MAX_RETAINED_REQUESTS, OPEN, PRUNE_ENDED_REQUESTS,
-    REQUEST_COLUMNS, advance, authorize, begin, corrupt, current_authorization, device_audit,
-    device_enrollment, from_sql, load_enrollment, owner_audit, sql_count, sql_time,
+    REQUEST_COLUMNS, advance, audit, authorize, begin, corrupt, current_authorization,
+    device_audit, device_enrollment, from_sql, load_enrollment, owner_audit, sql_count, sql_time,
 };
 use crate::Consent;
 use crate::identity::{EnrollmentId, Entropy, PublicKey};
@@ -396,6 +396,7 @@ impl Store {
                 created_at: now,
                 confirm_by,
                 expires_at,
+                archived_at: None,
             };
             view.digest = view.compute_digest();
             conn.execute(
@@ -547,6 +548,7 @@ impl Store {
                 created_at: effective_now,
                 confirm_by: None,
                 expires_at,
+                archived_at: None,
             };
             view.digest = view.compute_digest();
             let released = conn.execute(
@@ -837,6 +839,7 @@ pub(super) struct RawRequest {
     confirm_by: Option<i64>,
     expires_at: i64,
     denied: bool,
+    archived_at: Option<i64>,
 }
 
 impl RawRequest {
@@ -865,6 +868,7 @@ impl RawRequest {
             confirm_by: r.get(20)?,
             expires_at: r.get(21)?,
             denied: r.get(22)?,
+            archived_at: r.get(23)?,
         })
     }
 
@@ -939,6 +943,7 @@ impl RawRequest {
             created_at: from_sql(self.created_at)?,
             confirm_by,
             expires_at,
+            archived_at: self.archived_at.map(from_sql).transpose()?,
         };
         if view.compute_digest() != view.digest {
             return Err(corrupt());
@@ -960,6 +965,113 @@ pub(super) fn load_request(
     .optional()?
     .ok_or(PolicyError::NotFound)?
     .view(now)
+}
+
+impl Store {
+    /// Session-authenticated archive/unarchive for an ended route request.
+    pub fn set_route_request_archived(
+        &mut self,
+        session: &crate::owner::WriteSession,
+        id: &RequestId,
+        archived: bool,
+        now: u64,
+    ) -> Result<RouteRequestView, PolicyError> {
+        if now >= session.expires_at() {
+            return Err(PolicyError::NotFound);
+        }
+        let now_sql = sql_time(now)?;
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            begin(conn, now_sql)?;
+            let view = load_request(conn, id, now)?;
+            if matches!(
+                view.status,
+                RequestStatus::Awaiting | RequestStatus::Approved
+            ) {
+                return Err(PolicyError::NotActive);
+            }
+            let archived_at = archived.then_some(now_sql);
+            conn.execute(
+                "UPDATE route_requests SET archived_at = ?1
+                 WHERE id = ?2 AND status IN ('expired', 'revoked', 'released')",
+                params![archived_at, id.as_bytes().as_slice()],
+            )?;
+            let e = load_enrollment(conn, &view.enrollment)?;
+            let event = if archived {
+                "route-request-archived"
+            } else {
+                "route-request-unarchived"
+            };
+            audit(
+                conn,
+                now,
+                event,
+                "passkey",
+                &view.enrollment,
+                Some(&view.digest),
+                e.revision,
+            )?;
+            load_request(conn, id, now)
+        })
+    }
+
+    /// Passkey-signed permanent removal of an archived, ended route request.
+    pub fn delete_route_request(
+        &mut self,
+        command: VerifiedOwnerCommand,
+        id: &RequestId,
+        now: u64,
+    ) -> Result<(), PolicyError> {
+        let now_sql = sql_time(now)?;
+        self.transaction(|tx| {
+            let conn = tx.connection();
+            begin(conn, now_sql)?;
+            let view = load_request(conn, id, now)?;
+            let e = load_enrollment(conn, &view.enrollment)?;
+            authorize(
+                tx,
+                &command,
+                OwnerAction::DeleteRequest,
+                &view.digest,
+                e.revision,
+            )?;
+            if matches!(
+                view.status,
+                RequestStatus::Awaiting | RequestStatus::Approved
+            ) || view.archived_at.is_none()
+            {
+                return Err(PolicyError::NotActive);
+            }
+            let blocked: bool = conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM policy_work WHERE kind = 'cleanup' AND request = ?1
+                 ) OR EXISTS (
+                    SELECT 1 FROM route_reservations WHERE request = ?1
+                 )",
+                [id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if blocked {
+                return Err(PolicyError::NotActive);
+            }
+            conn.execute(
+                "DELETE FROM route_requests WHERE id = ?1",
+                [id.as_bytes().as_slice()],
+            )?;
+            let revision = e.revision + 1;
+            advance(conn, &view.enrollment)?;
+            owner_audit(
+                conn,
+                now,
+                "route-request-deleted",
+                &command,
+                &view.enrollment,
+                Some(&view.digest),
+                revision,
+            )?;
+            Ok(())
+        })
+    }
 }
 
 // ---- Audit ----

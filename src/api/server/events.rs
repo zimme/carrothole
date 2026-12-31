@@ -512,6 +512,7 @@ mod tests {
             integrated: false,
             activity: Default::default(),
             forward_client_ip: false,
+            archive_retention_days: 30,
             websocket_hosts: Default::default(),
             tcp_exposure: Default::default(),
             udp_exposure: Default::default(),

@@ -396,11 +396,11 @@ paths:
     get:
       tags: [Owner authentication]
       operationId: listOwnerPasskeys
-      summary: List active owner passkeys and credential-set revision
+      summary: List owner passkeys (active and revoked) and credential-set revision
       security: [{ OwnerCookie: [] }]
       responses:
         "200":
-          description: Active passkeys with credential-set digest, RP metadata, labels, and AAGUIDs.
+          description: Passkeys with credential-set digest, active flag, archive timestamp, RP metadata, labels, and AAGUIDs.
           content:
             application/json:
               schema:
@@ -416,16 +416,19 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [id, digest, createdAt, lastUsedAt, label, aaguid]
+                      required: [id, digest, active, createdAt, lastUsedAt, label, aaguid, archivedAt]
                       additionalProperties: false
                       properties:
                         id: { type: string, maxLength: 1364 }
                         digest: { $ref: "#/components/schemas/Digest" }
+                        active: { type: boolean }
                         createdAt: { $ref: "#/components/schemas/UnixSeconds" }
                         lastUsedAt:
                           oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }]
                         label: { type: [string, "null"], minLength: 1, maxLength: 64 }
                         aaguid: { type: [string, "null"], pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
+                        archivedAt:
+                          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }]
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -526,6 +529,61 @@ paths:
           description: Passkey revoked.
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/owner/passkeys/{credentialId}/archive:
+    post:
+      tags: [Owner authentication]
+      operationId: archiveOwnerPasskey
+      summary: Archive or unarchive a revoked owner passkey
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveRequest" }
+      responses:
+        "200":
+          description: Updated passkey record with archive timestamp.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/owner/passkeys/{credentialId}/delete:
+    post:
+      tags: [Owner authentication]
+      operationId: deleteOwnerPasskey
+      summary: Permanently remove an archived, revoked owner passkey
+      description: OwnerAction passkey.delete is bound to the passkey digest and current credential-set revision. The credential ID remains blocked in revoked_owner_credentials.
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerCommandProof" }
+      responses:
+        "204":
+          description: Archived passkey permanently removed.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
 
   /api/v1/owner/commands/challenges:
@@ -649,6 +707,7 @@ paths:
                 required: [reservations, truncated, events]
                 additionalProperties: false
                 properties:
+                  archiveRetentionDays: { type: integer, minimum: 0, maximum: 3650 }
                   reservations:
                     type: array
                     maxItems: 100
@@ -798,17 +857,75 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/Internal" }
 
+  /api/v1/owner/enrollments/{enrollmentId}/archive:
+    post:
+      tags: [Owner policy]
+      operationId: archiveEnrollment
+      summary: Archive or unarchive a revoked enrollment
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/EnrollmentId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveRequest" }
+      responses:
+        "200":
+          description: Updated enrollment view.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Enrollment" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /api/v1/owner/enrollments/{enrollmentId}/delete:
+    post:
+      tags: [Owner policy]
+      operationId: deleteEnrollment
+      summary: Permanently remove an archived, revoked enrollment
+      description: OwnerAction enrollment.delete is bound to the enrollment digest and current enrollment revision. The device key stays permanently blocked in revoked_keys.
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/EnrollmentId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerCommandProof" }
+      responses:
+        "200":
+          description: Archived enrollment permanently removed.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
   /api/v1/owner/enrollments/{enrollmentId}/grants:
     get:
       tags: [Owner policy]
       operationId: listEnrollmentGrants
-      summary: List the enrollment's active grants
+      summary: List the enrollment's grants
       security: [{ OwnerCookie: [] }]
       parameters:
         - $ref: "#/components/parameters/EnrollmentId"
+        - name: includeEnded
+          in: query
+          description: When true, includes expired and revoked grants alongside active grants.
+          schema: { type: boolean, default: false }
       responses:
         "200":
-          description: Active grants only, oldest first, up to 64 per enrollment.
+          description: Active grants (or all grants when includeEnded=true), oldest first.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/GrantList" }
@@ -876,6 +993,60 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Grant" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /api/v1/owner/grants/{grantId}/archive:
+    post:
+      tags: [Owner policy]
+      operationId: archiveGrant
+      summary: Archive or unarchive an ended grant
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/GrantId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveRequest" }
+      responses:
+        "200":
+          description: Updated grant representation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Grant" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /api/v1/owner/grants/{grantId}/delete:
+    post:
+      tags: [Owner policy]
+      operationId: deleteGrant
+      summary: Permanently remove an archived, ended grant
+      description: OwnerAction grant.delete is bound to the grant digest and current enrollment revision.
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/GrantId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerCommandProof" }
+      responses:
+        "200":
+          description: Archived grant permanently removed.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -1007,6 +1178,60 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
         "410": { $ref: "#/components/responses/Gone" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /api/v1/owner/route-requests/{requestId}/archive:
+    post:
+      tags: [Owner policy]
+      operationId: archiveRouteRequest
+      summary: Archive or unarchive an ended route request
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveRequest" }
+      responses:
+        "200":
+          description: Updated route request representation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteRequest" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /api/v1/owner/route-requests/{requestId}/delete:
+    post:
+      tags: [Owner policy]
+      operationId: deleteRouteRequest
+      summary: Permanently remove an archived, ended route request
+      description: OwnerAction request.delete is bound to the route request digest and current enrollment revision.
+      security: [{ OwnerCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/Origin"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerCommandProof" }
+      responses:
+        "200":
+          description: Archived route request permanently removed.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/Internal" }
 
 components:
@@ -1193,6 +1418,9 @@ components:
         expiresAt: {
           oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }],
         }
+        archivedAt: {
+          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }],
+        }
         revision: { type: integer, minimum: 0 }
         activeGrants: { type: integer, minimum: 0, description: Unexpired grants in the owner list for an active device. }
         pendingRequests: { type: integer, minimum: 0, description: Route requests awaiting a decision on an active device. }
@@ -1276,12 +1504,16 @@ components:
           enum: [
             enrollment.approve,
             enrollment.revoke,
+            enrollment.delete,
             grant.change,
+            grant.delete,
             request.confirm,
             request.deny,
             route.stop,
+            request.delete,
             passkey.register,
             passkey.remove,
+            passkey.delete,
           ]
         subject: { $ref: "#/components/schemas/Digest" }
         expectedRevision: { type: integer, minimum: 0 }
@@ -1373,6 +1605,12 @@ components:
       properties:
         ceremony: { $ref: "#/components/schemas/CeremonyId" }
         assertion: { $ref: "#/components/schemas/Assertion" }
+    ArchiveRequest:
+      type: object
+      additionalProperties: false
+      required: [archived]
+      properties:
+        archived: { type: boolean }
     RevisionResult:
       type: object
       additionalProperties: false
@@ -1471,6 +1709,9 @@ components:
         quota: { type: integer, minimum: 1, maximum: 64 }
         createdAt: { $ref: "#/components/schemas/UnixSeconds" }
         expiresAt: { $ref: "#/components/schemas/UnixSeconds" }
+        archivedAt: {
+          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }],
+        }
     GrantList:
       type: array
       maxItems: 64
@@ -1552,6 +1793,9 @@ components:
           oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }],
         }
         expiresAt: { $ref: "#/components/schemas/UnixSeconds" }
+        archivedAt: {
+          oneOf: [{ $ref: "#/components/schemas/UnixSeconds" }, { type: "null" }],
+        }
     RouteRequestPage:
       type: object
       additionalProperties: false

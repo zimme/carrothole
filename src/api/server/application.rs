@@ -900,6 +900,8 @@ impl Registry {
 // These runtime bindings own an exact-host registration or an opt-in loopback
 // listener. Provider-owned resources need an independent cleanup proof.
 pub(super) async fn retire_disconnected(site: &Arc<super::Management>) -> io::Result<()> {
+    let archive_retention_secs =
+        (site.archive_retention_days > 0).then(|| site.archive_retention_days * 86_400);
     let site = site.clone();
     tokio::task::spawn_blocking(move || {
         let mut store = site
@@ -911,21 +913,26 @@ pub(super) async fn retire_disconnected(site: &Arc<super::Management>) -> io::Re
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| io::Error::other("clock unavailable"))?
             .as_secs();
-        retire(&mut store, now, |binding| match binding {
-            PublicBinding::Http(host) => site
-                .application
-                .routes
-                .lock()
-                .is_ok_and(|map| !map.contains_key(host.as_str())),
-            PublicBinding::Udp(port) => site
-                .udp_exposure
-                .address(port.get())
-                .is_some_and(|ip| std::net::UdpSocket::bind((ip, port.get())).is_ok()),
-            PublicBinding::Tcp(port) => site
-                .tcp_exposure
-                .address(port.get())
-                .is_some_and(|ip| std::net::TcpListener::bind((ip, port.get())).is_ok()),
-        })
+        retire(
+            &mut store,
+            now,
+            archive_retention_secs,
+            |binding| match binding {
+                PublicBinding::Http(host) => site
+                    .application
+                    .routes
+                    .lock()
+                    .is_ok_and(|map| !map.contains_key(host.as_str())),
+                PublicBinding::Udp(port) => site
+                    .udp_exposure
+                    .address(port.get())
+                    .is_some_and(|ip| std::net::UdpSocket::bind((ip, port.get())).is_ok()),
+                PublicBinding::Tcp(port) => site
+                    .tcp_exposure
+                    .address(port.get())
+                    .is_some_and(|ip| std::net::TcpListener::bind((ip, port.get())).is_ok()),
+            },
+        )
         .map_err(|_| io::Error::other("route reservation cleanup failed"))
     })
     .await
@@ -935,11 +942,12 @@ pub(super) async fn retire_disconnected(site: &Arc<super::Management>) -> io::Re
 fn retire(
     store: &mut crate::store::Store,
     now: u64,
+    archive_retention_secs: Option<u64>,
     removed: impl Fn(&PublicBinding) -> bool,
 ) -> Result<(), crate::policy::PolicyError> {
     use crate::policy::WorkKind;
     // Leave the owner recovery path available if the clock needs confirmation.
-    match store.sweep_policy(now) {
+    match store.sweep_policy_with_archive_retention(now, archive_retention_secs) {
         Err(crate::policy::PolicyError::ClockJump) => return Ok(()),
         result => result?,
     }

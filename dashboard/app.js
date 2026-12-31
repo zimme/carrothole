@@ -3,9 +3,17 @@ import { $, failureMessage, text } from "./dom.js";
 import { createEventStream } from "./events.js";
 import {
   approveEnrollment,
+  archiveEnrollment,
+  archiveGrant,
+  archivePasskey,
+  archiveRoute,
   createGrant,
   createGrantListLoader,
   decideRoute,
+  deleteEnrollment,
+  deleteGrant,
+  deletePasskey,
+  deleteRoute,
   removePasskey,
   requestAddPasskeyOptions,
   revokeEnrollment,
@@ -33,6 +41,13 @@ let enrollmentMetaById = new Map();
 let reservationsById = new Map();
 /** @type {import("./types").TelemetrySnapshot | null} */
 let latestMetrics = null;
+let archiveRetentionDays = 30;
+/** @param {string} kind */
+function archiveRetentionText(kind) {
+  return archiveRetentionDays > 0
+    ? `Archived ${kind} are removed automatically after ${archiveRetentionDays} day${archiveRetentionDays === 1 ? "" : "s"}. Revoked keys stay permanently blocked.`
+    : `Automatic purge is disabled. Revoked keys stay permanently blocked after permanent removal.`;
+}
 /** @type {Map<string, {badge: HTMLElement, detail: HTMLElement | null}>} */
 let presenceElements = new Map();
 let selectedDevice = "";
@@ -597,14 +612,17 @@ function renderGrantList(state) {
     message.textContent = "Choose an active device to load its grants.";
     return;
   }
+  const activeGrants = state.grants.filter((g) => g.status === "active");
+  const endedVisible = state.grants.filter((g) => g.status !== "active" && !g.archivedAt);
+  const archivedGrants = state.grants.filter((g) => Boolean(g.archivedAt));
   extend.hidden = false;
-  extend.onclick = () => openApproval(enrollment, endpoints, state.grants);
-  if (!state.grants.length) {
+  extend.onclick = () => openApproval(enrollment, endpoints, activeGrants);
+  if (!activeGrants.length && !endedVisible.length && !archivedGrants.length) {
     message.textContent = "No access yet. Add a hostname or port to let this device open tunnels.";
     return;
   }
-  message.textContent = "";
-  for (const grant of state.grants) {
+  message.textContent = activeGrants.length ? "" : "No active grants.";
+  for (const grant of activeGrants) {
     const row = text("article", "grant-item", "");
     const details = text("details", "grant-item-details", "");
     details.dataset.grant = grant.id;
@@ -660,6 +678,80 @@ function renderGrantList(state) {
     row.append(details);
     host.append(row);
   }
+  for (const grant of endedVisible) {
+    const row = text("article", "grant-item", "");
+    const details = text("div", "grant-item-details", "");
+    details.append(
+      text("strong", "", grantScopeLabel(grant)),
+      text("span", "tag " + grant.status, grant.status),
+    );
+    const actions = text("div", "action-row", "");
+    const archiveBtn = text("button", "", "Archive");
+    archiveBtn.type = "button";
+    archiveBtn.addEventListener("click", async () => {
+      archiveBtn.disabled = true;
+      try {
+        await archiveGrant(grant.id, true, { request: req });
+        note(`${grantScopeLabel(grant)} grant archived.`);
+        await load();
+      } catch (error) {
+        note(failureMessage(error) || "Could not archive grant.", true);
+        archiveBtn.disabled = false;
+      }
+    });
+    actions.append(archiveBtn);
+    row.append(details, actions);
+    host.append(row);
+  }
+  if (archivedGrants.length) {
+    const section = text("details", "archived-section", "");
+    section.append(
+      text("summary", "", `Archived grants (${archivedGrants.length})`),
+      text("p", "meta archived-hint", archiveRetentionText("grants")),
+    );
+    for (const grant of archivedGrants) {
+      const row = text("article", "grant-item", "");
+      const details = text("div", "grant-item-details", "");
+      details.append(
+        text("strong", "", grantScopeLabel(grant)),
+        text("span", "meta", `${grant.status} · Archived ${new Date((grant.archivedAt ?? 0) * 1000).toLocaleString()}`),
+      );
+      const actions = text("div", "action-row", "");
+      const unarchiveBtn = text("button", "", "Unarchive");
+      unarchiveBtn.type = "button";
+      unarchiveBtn.addEventListener("click", async () => {
+        unarchiveBtn.disabled = true;
+        try {
+          await archiveGrant(grant.id, false, { request: req });
+          note(`${grantScopeLabel(grant)} grant restored from archive.`);
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not unarchive grant.", true);
+          unarchiveBtn.disabled = false;
+        }
+      });
+      const removeBtn = text("button", "danger", "Remove permanently");
+      removeBtn.type = "button";
+      removeBtn.addEventListener("click", async () => {
+        const current = loadedEnrollments.find((item) => item.id === state.enrollmentId);
+        if (!current) return;
+        if (!confirm(`Permanently remove archived grant ${grantScopeLabel(grant)}?`)) return;
+        removeBtn.disabled = true;
+        try {
+          await deleteGrant(current, grant, { request: req, getAssertion });
+          note(`${grantScopeLabel(grant)} grant permanently removed.`);
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not remove grant.", true);
+          removeBtn.disabled = false;
+        }
+      });
+      actions.append(unarchiveBtn, removeBtn);
+      row.append(details, actions);
+      section.append(row);
+    }
+    host.append(section);
+  }
 }
 let routeGeneration = 0;
 /** @param {string} id @param {number} generation */
@@ -675,6 +767,8 @@ async function loadRoutes(id, generation) {
   try {
     let token = null, snapshot = null;
     const pending = [];
+    const ended = [];
+    const archivedRoutes = [];
     for (let page = 0; page < 44; page++) {
       /** @type {{snapshot: string, nextPageToken: string | null, items: import("./types").Route[]}} */
       const result = await req(
@@ -688,13 +782,17 @@ async function loadRoutes(id, generation) {
         result.items.some((r) => r.enrollmentId !== id)
       ) throw Error("Invalid request list. Refresh to try again.");
       snapshot = result.snapshot;
-      pending.push(...result.items.filter((r) => r.status === "awaiting"));
+      for (const r of result.items) {
+        if (r.status === "awaiting") pending.push(r);
+        else if (r.archivedAt) archivedRoutes.push(r);
+        else if (["expired", "revoked", "released", "denied"].includes(r.status)) ended.push(r);
+      }
       token = result.nextPageToken;
       if (!token) break;
     }
     if (token) throw Error("Request history is too large to review.");
     host.replaceChildren();
-    $("device-requests").hidden = pending.length === 0;
+    $("device-requests").hidden = !pending.length && !ended.length && !archivedRoutes.length;
     message.textContent = pending.length
       ? "Check the destination and terms before approving."
       : "No requests awaiting approval.";
@@ -769,6 +867,79 @@ async function loadRoutes(id, generation) {
         row.append(button);
       }
       host.append(row);
+    }
+    for (const r of ended) {
+      const p = r.public;
+      const label = p.protocol.toUpperCase() + " " + (p.protocol === "http" ? p.hostname : p.port);
+      const row = text("article", "grant-item", "");
+      const details = text("div", "grant-item-details", "");
+      details.append(text("strong", "", label), text("span", "tag " + r.status, r.status));
+      const archiveBtn = text("button", "", "Archive");
+      archiveBtn.type = "button";
+      archiveBtn.addEventListener("click", async () => {
+        archiveBtn.disabled = true;
+        try {
+          await archiveRoute(r.id, true, { request: req });
+          note("Route request archived.");
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not archive request.", true);
+          archiveBtn.disabled = false;
+        }
+      });
+      row.append(details, archiveBtn);
+      host.append(row);
+    }
+    if (archivedRoutes.length) {
+      const section = text("details", "archived-section", "");
+      section.append(
+        text("summary", "", `Archived requests (${archivedRoutes.length})`),
+        text("p", "meta archived-hint", archiveRetentionText("route requests")),
+      );
+      for (const r of archivedRoutes) {
+        const p = r.public;
+        const label = p.protocol.toUpperCase() + " " + (p.protocol === "http" ? p.hostname : p.port);
+        const row = text("article", "grant-item", "");
+        const details = text("div", "grant-item-details", "");
+        details.append(
+          text("strong", "", label),
+          text("span", "meta", `${r.status} · Archived ${new Date((r.archivedAt ?? 0) * 1000).toLocaleString()}`),
+        );
+        const actions = text("div", "action-row", "");
+        const unarchiveBtn = text("button", "", "Unarchive");
+        unarchiveBtn.type = "button";
+        unarchiveBtn.addEventListener("click", async () => {
+          unarchiveBtn.disabled = true;
+          try {
+            await archiveRoute(r.id, false, { request: req });
+            note("Route request restored from archive.");
+            await load();
+          } catch (error) {
+            note(failureMessage(error) || "Could not unarchive request.", true);
+            unarchiveBtn.disabled = false;
+          }
+        });
+        const removeBtn = text("button", "danger", "Remove permanently");
+        removeBtn.type = "button";
+        removeBtn.addEventListener("click", async () => {
+          const enrollment = loadedEnrollments.find((e) => e.id === id);
+          if (!enrollment) return;
+          if (!confirm(`Permanently remove archived request ${label}?`)) return;
+          removeBtn.disabled = true;
+          try {
+            await deleteRoute(enrollment, r, { request: req, getAssertion });
+            note("Route request permanently removed.");
+            await load();
+          } catch (error) {
+            note(failureMessage(error) || "Could not remove request.", true);
+            removeBtn.disabled = false;
+          }
+        });
+        actions.append(unarchiveBtn, removeBtn);
+        row.append(details, actions);
+        section.append(row);
+      }
+      host.append(section);
     }
   } catch (error) {
     if (generation !== routeGeneration) return;
@@ -1248,6 +1419,9 @@ const resetRoutes = overviewFilter("reservations", { serving: "Serving tunnels",
  * @param {boolean} [refreshMetrics]
  */
 function renderOverview(data, refreshMetrics = true) {
+  if (typeof data.archiveRetentionDays === "number") {
+    archiveRetentionDays = data.archiveRetentionDays;
+  }
   reservationsById = new Map(data.reservations.map((item) => [item.requestId, item]));
   const routes = $("reservations");
   routes.replaceChildren();
@@ -1403,10 +1577,12 @@ async function renderDevices(items, suggestions, options = {}) {
   }
 
   let restore;
+  const visibleDevices = items.filter((item) => !item.archivedAt);
+  const archivedDevices = items.filter((item) => Boolean(item.archivedAt));
   // Keep requests visible above approved devices and retired identities.
   /** @param {import("./types").Enrollment} item */
   const rank = item => item.status === "pending" ? 0 : item.pendingRequests ? 1 : item.status === "active" ? 2 : 3;
-  for (const e of [...items].sort((a, b) => rank(a) - rank(b))) {
+  for (const e of [...visibleDevices].sort((a, b) => rank(a) - rank(b))) {
     const presenceBadge = text("span", "tag presence-badge", "Offline");
     const presenceDetail = text("div", "meta", "Connector offline");
     applyPresenceBadge(presenceBadge, presenceDetail, e.presence ?? options.presenceMap?.[e.id]);
@@ -1462,11 +1638,74 @@ async function renderDevices(items, suggestions, options = {}) {
         if (row.isConnected) return showAccess(row, e.id);
       });
       if (e.id === previous) restore = row;
+    } else if (e.status === "revoked") {
+      identity.open = true;
+      const archiveBtn = text("button", "", "Archive device");
+      archiveBtn.type = "button";
+      archiveBtn.addEventListener("click", async () => {
+        archiveBtn.disabled = true;
+        try {
+          await archiveEnrollment(e.id, true, { request: req });
+          note(`${e.label} archived.`);
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not archive device.", true);
+          archiveBtn.disabled = false;
+        }
+      });
+      identity.append(archiveBtn);
     } else {
       identity.open = true;
     }
     row.append(identity);
     host.append(row);
+  }
+  if (archivedDevices.length) {
+    const section = text("details", "archived-section", "");
+    section.append(
+      text("summary", "", `Archived devices (${archivedDevices.length})`),
+      text("p", "meta archived-hint", archiveRetentionText("devices")),
+    );
+    for (const e of archivedDevices) {
+      const row = text("article", "grant-item", "");
+      const details = text("div", "grant-item-details", "");
+      details.append(
+        text("strong", "", e.label),
+        text("span", "meta", `Revoked · Archived ${new Date((e.archivedAt ?? 0) * 1000).toLocaleString()} · ${e.id}`),
+      );
+      const actions = text("div", "action-row", "");
+      const unarchiveBtn = text("button", "", "Unarchive");
+      unarchiveBtn.type = "button";
+      unarchiveBtn.addEventListener("click", async () => {
+        unarchiveBtn.disabled = true;
+        try {
+          await archiveEnrollment(e.id, false, { request: req });
+          note(`${e.label} restored from archive.`);
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not unarchive device.", true);
+          unarchiveBtn.disabled = false;
+        }
+      });
+      const removeBtn = text("button", "danger", "Remove permanently");
+      removeBtn.type = "button";
+      removeBtn.addEventListener("click", async () => {
+        if (!confirm(`Permanently remove archived device ${e.label}? Its key remains blocked from re-enrolling.`)) return;
+        removeBtn.disabled = true;
+        try {
+          await deleteEnrollment(e, { request: req, getAssertion });
+          note(`${e.label} permanently removed.`);
+          await load();
+        } catch (error) {
+          note(failureMessage(error) || "Could not remove device.", true);
+          removeBtn.disabled = false;
+        }
+      });
+      actions.append(unarchiveBtn, removeBtn);
+      row.append(details, actions);
+      section.append(row);
+    }
+    host.append(section);
   }
   resetDevices();
   if (restore) {
@@ -1593,9 +1832,12 @@ async function loadPasskeys() {
     const data = await req("/owner/passkeys");
     if (generation !== passkeyGeneration) return;
     loadedPasskeys = data;
+    const activeItems = data.items.filter((item) => item.active !== false);
+    const revokedVisible = data.items.filter((item) => item.active === false && !item.archivedAt);
+    const archivedPasskeys = data.items.filter((item) => item.active === false && Boolean(item.archivedAt));
     host.replaceChildren();
-    msg.textContent = data.items.length + " active passkey" + (data.items.length === 1 ? "" : "s") + ".";
-    for (const item of data.items) {
+    msg.textContent = activeItems.length + " active passkey" + (activeItems.length === 1 ? "" : "s") + ".";
+    for (const item of activeItems) {
       const row = text("article", "grant-item", "");
       const details = text("div", "grant-item-details", "");
       const titleLine = text("div", "", "");
@@ -1615,9 +1857,9 @@ async function loadPasskeys() {
       );
       const remove = text("button", "danger", "Remove");
       remove.type = "button";
-      remove.disabled = data.items.length <= 1;
+      remove.disabled = activeItems.length <= 1;
       remove.addEventListener("click", async () => {
-        if (!loadedPasskeys || loadedPasskeys.items.length <= 1) return;
+        if (!loadedPasskeys || activeItems.length <= 1) return;
         remove.disabled = true;
         try {
           await removePasskey(item.id, item.digest, loadedPasskeys.revision, { request: req, getAssertion });
@@ -1680,7 +1922,77 @@ async function loadPasskeys() {
       row.append(details, remove, renameBtn, renameForm);
       host.append(row);
     }
-    void syncAcceptedCredentials(data.rpId, data.userId, data.items);
+    for (const item of revokedVisible) {
+      const displayLabel = item.label || ("Passkey " + item.id.slice(0, 12) + "…");
+      const row = text("article", "grant-item", "");
+      const details = text("div", "grant-item-details", "");
+      details.append(text("strong", "", displayLabel), text("span", "tag revoked", "revoked"));
+      const archiveBtn = text("button", "", "Archive");
+      archiveBtn.type = "button";
+      archiveBtn.addEventListener("click", async () => {
+        archiveBtn.disabled = true;
+        try {
+          await archivePasskey(item.id, true, { request: req });
+          note("Passkey archived.");
+          await loadPasskeys();
+        } catch (e) {
+          note(failureMessage(e) || "Could not archive passkey.", true);
+          archiveBtn.disabled = false;
+        }
+      });
+      row.append(details, archiveBtn);
+      host.append(row);
+    }
+    if (archivedPasskeys.length) {
+      const section = text("details", "archived-section", "");
+      section.append(
+        text("summary", "", `Archived passkeys (${archivedPasskeys.length})`),
+        text("p", "meta archived-hint", archiveRetentionText("passkeys")),
+      );
+      for (const item of archivedPasskeys) {
+        const displayLabel = item.label || ("Passkey " + item.id.slice(0, 12) + "…");
+        const row = text("article", "grant-item", "");
+        const details = text("div", "grant-item-details", "");
+        details.append(
+          text("strong", "", displayLabel),
+          text("span", "meta", `Revoked · Archived ${new Date((item.archivedAt ?? 0) * 1000).toLocaleString()}`),
+        );
+        const actions = text("div", "action-row", "");
+        const unarchiveBtn = text("button", "", "Unarchive");
+        unarchiveBtn.type = "button";
+        unarchiveBtn.addEventListener("click", async () => {
+          unarchiveBtn.disabled = true;
+          try {
+            await archivePasskey(item.id, false, { request: req });
+            note("Passkey restored from archive.");
+            await loadPasskeys();
+          } catch (e) {
+            note(failureMessage(e) || "Could not unarchive passkey.", true);
+            unarchiveBtn.disabled = false;
+          }
+        });
+        const deleteBtn = text("button", "danger", "Remove permanently");
+        deleteBtn.type = "button";
+        deleteBtn.addEventListener("click", async () => {
+          if (!loadedPasskeys) return;
+          if (!confirm(`Permanently remove archived passkey ${displayLabel}?`)) return;
+          deleteBtn.disabled = true;
+          try {
+            await deletePasskey(item.id, item.digest, loadedPasskeys.revision, { request: req, getAssertion });
+            note("Passkey permanently removed.");
+            await loadPasskeys();
+          } catch (e) {
+            note(failureMessage(e) || "Could not remove passkey.", true);
+            deleteBtn.disabled = false;
+          }
+        });
+        actions.append(unarchiveBtn, deleteBtn);
+        row.append(details, actions);
+        section.append(row);
+      }
+      host.append(section);
+    }
+    void syncAcceptedCredentials(data.rpId, data.userId, activeItems);
   } catch (e) {
     if (generation !== passkeyGeneration) return;
     msg.textContent = failureMessage(e) || "Could not load passkeys.";

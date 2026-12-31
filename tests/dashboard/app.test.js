@@ -438,7 +438,7 @@ test('dashboard runs passkey registration, sign-in, SSE, telemetry, tunnel stop/
         reservationStoppable = false;
         return Response.json({ ...sampleRoute, status: 'released' });
       }
-      if (path.endsWith('/grants')) return Response.json(options.method === 'POST' ? { id: 'synthetic' } : []);
+      if (path.endsWith('/grants') || path.includes('/grants?')) return Response.json(options.method === 'POST' ? { id: 'synthetic' } : []);
       if (path === '/api/v1/owner/passkeys') {
         return Response.json({ revision: 7, digest: 'c'.repeat(64), rpId: hostname, userId: 'AQ', items: passkeyItems });
       }
@@ -710,7 +710,7 @@ test('dashboard runs passkey registration, sign-in, SSE, telemetry, tunnel stop/
     assert.match(field('notice').textContent, /Grant created/);
     assert.ok(calls.includes('/api/v1/owner/enrollments/enr_00112233445566778899aabbccddeeff/grants'));
     assert.equal(field('request-list').childNodes.length, 1);
-    const grantIndex = calls.findIndex((path) => path.endsWith('/grants'));
+    const grantIndex = calls.findIndex((path) => path.endsWith('/grants?includeEnded=true'));
     const requestIndex = calls.findIndex((path) => path.includes('/route-requests?'));
     assert.ok(grantIndex >= 0 && requestIndex > grantIndex);
 

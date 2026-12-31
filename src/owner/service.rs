@@ -126,6 +126,7 @@ pub struct CredentialView {
     pub last_used_at: Option<u64>,
     pub label: Option<String>,
     pub aaguid: Option<String>,
+    pub archived_at: Option<u64>,
 }
 
 /// Validate a human-readable passkey label (1..=64 trimmed chars, no control
@@ -287,7 +288,7 @@ impl OwnerAuthority {
         let conn = store.reader();
         let mut statement = conn.prepare(
             "SELECT id, algorithm, public_key, sign_count, status, created_at, last_used_at,
-                    label, aaguid
+                    label, aaguid, archived_at
              FROM owner_credentials ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], |r| {
@@ -301,11 +302,13 @@ impl OwnerAuthority {
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<Vec<u8>>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
             ))
         })?;
         let mut views = Vec::new();
         for row in rows {
-            let (id, algorithm, key, count, status, created, used, label, aaguid) = row?;
+            let (id, algorithm, key, count, status, created, used, label, aaguid, archived_at) =
+                row?;
             let aaguid = aaguid
                 .map(|bytes| {
                     <[u8; 16]>::try_from(bytes)
@@ -323,6 +326,7 @@ impl OwnerAuthority {
                 last_used_at: used.map(from_sql).transpose()?,
                 label,
                 aaguid,
+                archived_at: archived_at.map(from_sql).transpose()?,
             });
         }
         Ok(views)
@@ -723,6 +727,7 @@ impl OwnerAuthority {
                     last_used_at: None,
                     label,
                     aaguid: Some(aaguid_formatted),
+                    archived_at: None,
                 })
             })
         })
@@ -779,6 +784,162 @@ impl OwnerAuthority {
                 None,
                 None,
                 None,
+            )
+        })
+    }
+
+    /// Session-authenticated archive/unarchive for an already-revoked passkey.
+    pub fn set_passkey_archived(
+        &self,
+        store: &mut Store,
+        session: &WriteSession,
+        credential_id: &[u8],
+        archived: bool,
+        now: u64,
+    ) -> Result<CredentialView, OwnerError> {
+        if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID {
+            return Err(OwnerError::Malformed);
+        }
+        let now_sql = sql_time(now)?;
+        store.transaction(|tx| {
+            if now >= session.expires_at() {
+                return Err(OwnerError::NoSession);
+            }
+            let conn = tx.connection();
+            let live: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM owner_sessions WHERE id = ?1)",
+                [session.id().as_slice()],
+                |r| r.get(0),
+            )?;
+            if !live {
+                return Err(OwnerError::NoSession);
+            }
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM owner_credentials WHERE id = ?1",
+                    [credential_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match status.as_deref() {
+                None => return Err(OwnerError::UnknownCredential),
+                Some("revoked") => {}
+                Some(_) => return Err(OwnerError::WrongPurpose),
+            }
+            let archived_at = archived.then_some(now_sql);
+            conn.execute(
+                "UPDATE owner_credentials SET archived_at = ?2
+                 WHERE id = ?1 AND status = 'revoked'",
+                params![credential_id, archived_at],
+            )?;
+            let row = conn.query_row(
+                "SELECT id, algorithm, public_key, sign_count, status, created_at, last_used_at,
+                        label, aaguid, archived_at
+                 FROM owner_credentials WHERE id = ?1",
+                [credential_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<Vec<u8>>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )?;
+            let (id, algorithm, key, count, status, created, used, label, aaguid, archived_at) =
+                row;
+            let aaguid = aaguid
+                .map(|bytes| {
+                    <[u8; 16]>::try_from(bytes)
+                        .map(|arr| format_aaguid(&arr))
+                        .map_err(|_| corrupt())
+                })
+                .transpose()?;
+            let digest = credential_digest(&id, algorithm, &key);
+            let event = if archived {
+                "passkey-archived"
+            } else {
+                "passkey-unarchived"
+            };
+            audit(conn, now, event, Some(&id), None, Some(&digest), None)?;
+            Ok(CredentialView {
+                digest,
+                credential_id: id,
+                algorithm,
+                active: status == "active",
+                sign_count: u32::try_from(count).map_err(|_| corrupt())?,
+                created_at: from_sql(created)?,
+                last_used_at: used.map(from_sql).transpose()?,
+                label,
+                aaguid,
+                archived_at: archived_at.map(from_sql).transpose()?,
+            })
+        })
+    }
+
+    /// Passkey-signed permanent removal of an archived, revoked passkey.
+    /// `revoked_owner_credentials` stays append-only so its credential ID cannot
+    /// be registered again.
+    pub fn delete_passkey(
+        &self,
+        store: &mut Store,
+        command: VerifiedOwnerCommand,
+        credential_id: &[u8],
+        now: u64,
+    ) -> Result<(), OwnerError> {
+        if command.action() != OwnerAction::DeletePasskey {
+            return Err(OwnerError::WrongPurpose);
+        }
+        if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID {
+            return Err(OwnerError::Malformed);
+        }
+        store.transaction(|tx| {
+            if !command.signer_is_active(tx)? {
+                return Err(OwnerError::RevokedCredential);
+            }
+            let conn = tx.connection();
+            let current = current_revision(conn)?;
+            if command.expected_revision() != current {
+                return Err(OwnerError::StaleRevision);
+            }
+            let row: Option<(i64, Vec<u8>, String, Option<i64>)> = conn
+                .query_row(
+                    "SELECT algorithm, public_key, status, archived_at
+                     FROM owner_credentials WHERE id = ?1",
+                    [credential_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((algorithm, key, status, archived_at)) = row else {
+                return Err(OwnerError::UnknownCredential);
+            };
+            let digest = credential_digest(credential_id, algorithm, &key);
+            if command.subject() != &digest {
+                return Err(OwnerError::StaleRevision);
+            }
+            if status != "revoked" || archived_at.is_none() {
+                return Err(OwnerError::WrongPurpose);
+            }
+            conn.execute(
+                "DELETE FROM owner_credentials WHERE id = ?1",
+                [credential_id],
+            )?;
+            advance_revision(conn)?;
+            let revision = current_revision(conn)?;
+            audit(
+                conn,
+                now,
+                "passkey-deleted",
+                Some(credential_id),
+                Some(OwnerAction::DeletePasskey),
+                Some(&digest),
+                Some(revision),
             )
         })
     }

@@ -776,15 +776,16 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
                 };
                 let items: Vec<Value> = list
                     .into_iter()
-                    .filter(|c| c.active)
                     .map(|c| {
                         json!({
                             "id": URL_SAFE_NO_PAD.encode(&c.credential_id),
                             "digest": hex(c.digest.as_bytes()),
+                            "active": c.active,
                             "createdAt": c.created_at,
                             "lastUsedAt": c.last_used_at,
                             "label": c.label,
                             "aaguid": c.aaguid,
+                            "archivedAt": c.archived_at,
                         })
                     })
                     .collect();
@@ -1107,6 +1108,155 @@ pub(super) async fn passkeys(site: &Management, req: Request<Incoming>) -> Respo
         return response;
     }
 
+    if let Some(encoded_id) = path
+        .strip_prefix("/api/v1/owner/passkeys/")
+        .and_then(|s| s.strip_suffix("/archive"))
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ArchivePasskeyInput {
+            archived: bool,
+        }
+        let Some(target_id) = decode(encoded_id, 1364) else {
+            return reject(400, "invalid-request");
+        };
+        let Ok(input) = serde_json::from_slice::<ArchivePasskeyInput>(&bytes) else {
+            return reject(400, "invalid-request");
+        };
+        let response = site
+            .database
+            .run(move |store| {
+                let Some(now) = now() else {
+                    return reject(500, "internal");
+                };
+                let auth = match authority.authenticate_write(
+                    store,
+                    cookie.as_deref(),
+                    Some(&csrf),
+                    Some(&origin),
+                    now,
+                    &mut OsEntropy,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return owner_status(e),
+                };
+                match authority.set_passkey_archived(
+                    store,
+                    &auth.session,
+                    &target_id,
+                    input.archived,
+                    now,
+                ) {
+                    Ok(c) => {
+                        let mut res = answer(
+                            200,
+                            json!({
+                                "id": URL_SAFE_NO_PAD.encode(&c.credential_id),
+                                "digest": hex(c.digest.as_bytes()),
+                                "active": c.active,
+                                "createdAt": c.created_at,
+                                "lastUsedAt": c.last_used_at,
+                                "label": c.label,
+                                "aaguid": c.aaguid,
+                                "archivedAt": c.archived_at,
+                            }),
+                        );
+                        if let Some(rotated) = auth.rotated {
+                            let rem = auth.session.expires_at().saturating_sub(now);
+                            if let Ok(v) = header::HeaderValue::from_str(
+                                &crate::owner::session_cookie(&rotated, rem),
+                            ) {
+                                res.headers_mut().append(header::SET_COOKIE, v);
+                            }
+                        }
+                        res
+                    }
+                    Err(OwnerError::UnknownCredential) => reject(404, "not-found"),
+                    Err(OwnerError::WrongPurpose) => reject(409, "conflict"),
+                    Err(e) => owner_status(e),
+                }
+            })
+            .await;
+        if response.status().is_success() {
+            site.metrics.notify_event();
+        }
+        return response;
+    }
+
+    if let Some(encoded_id) = path
+        .strip_prefix("/api/v1/owner/passkeys/")
+        .and_then(|s| s.strip_suffix("/delete"))
+    {
+        let Some(target_id) = decode(encoded_id, 1364) else {
+            return reject(400, "invalid-request");
+        };
+        let Ok(input) = serde_json::from_slice::<PasskeyCommandInput>(&bytes) else {
+            return reject(400, "invalid-request");
+        };
+        let (Some(ceremony), Some(subject), Some(assertion)) = (
+            CeremonyId::parse(&input.ceremony),
+            decode_hex32(&input.subject),
+            decode_assertion(input.assertion),
+        ) else {
+            return reject(400, "invalid-request");
+        };
+        if input.verifier != "passkey"
+            || OwnerAction::parse(&input.action) != Some(OwnerAction::DeletePasskey)
+        {
+            return reject(400, "invalid-request");
+        }
+        let expected_rev = input.expected_revision;
+        let response = site
+            .database
+            .run(move |store| {
+                let Some(now) = now() else {
+                    return reject(500, "internal");
+                };
+                let auth = match authority.authenticate_write(
+                    store,
+                    cookie.as_deref(),
+                    Some(&csrf),
+                    Some(&origin),
+                    now,
+                    &mut OsEntropy,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return owner_status(e),
+                };
+                let command = match authority.finish_command(
+                    store,
+                    &auth.session,
+                    &ceremony,
+                    &assertion,
+                    now,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return owner_status(e),
+                };
+                if command.action() != OwnerAction::DeletePasskey
+                    || *command.subject() != subject
+                    || command.expected_revision() != expected_rev
+                {
+                    return reject(409, "conflict");
+                }
+                match authority.delete_passkey(store, command, &target_id, now) {
+                    Ok(()) => {
+                        no_content_with_rotation(auth.rotated, auth.session.expires_at(), now)
+                    }
+                    Err(OwnerError::UnknownCredential) => reject(404, "not-found"),
+                    Err(OwnerError::WrongPurpose | OwnerError::StaleRevision) => {
+                        reject(409, "conflict")
+                    }
+                    Err(e) => owner_status(e),
+                }
+            })
+            .await;
+        if response.status().is_success() {
+            site.metrics.notify_event();
+        }
+        return response;
+    }
+
     reject(404, "not-found")
 }
 
@@ -1180,6 +1330,7 @@ mod tests {
             integrated: false,
             activity: Default::default(),
             forward_client_ip: false,
+            archive_retention_days: 30,
             websocket_hosts: Default::default(),
             tcp_exposure: Default::default(),
             udp_exposure: Default::default(),
@@ -1349,12 +1500,17 @@ mod tests {
         let list: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(list["rpId"], "carrothole.example.com");
         assert!(list["userId"].as_str().is_some());
-        assert_eq!(list["items"].as_array().unwrap().len(), 1);
-        assert_eq!(list["items"][0]["label"], "Work Laptop");
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let active_item = items.iter().find(|i| i["active"] == true).unwrap();
+        let revoked_item = items.iter().find(|i| i["active"] == false).unwrap();
+        assert_eq!(active_item["label"], "Work Laptop");
         assert_eq!(
-            list["items"][0]["aaguid"],
+            active_item["aaguid"],
             "12121212-1212-1212-1212-121212121212"
         );
+        assert!(active_item["archivedAt"].is_null());
+        assert!(revoked_item["archivedAt"].is_null());
 
         // Wrong Origin on GET /passkeys is rejected.
         let req = Request::builder()

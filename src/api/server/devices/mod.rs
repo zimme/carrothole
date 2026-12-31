@@ -4,7 +4,7 @@
 mod commands;
 pub(super) mod serialize;
 
-use commands::{Command, CreateGrantInput, WriteInput, command, create_grant};
+use commands::{ArchiveInput, Command, CreateGrantInput, WriteInput, command, create_grant};
 use serialize::{
     activity_page, device_summaries, overview, render_grant, render_route_request,
     render_suggestions,
@@ -412,17 +412,27 @@ pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Ou
     let query_text = req.uri().query().map(str::to_owned);
     let route_list =
         path.starts_with("/api/v1/owner/enrollments/") && path.ends_with("/route-requests");
-    let allows_query =
-        req.method() == Method::GET && (path == LIST || route_list || path == ACTIVITY);
+    let grants_list = path.starts_with("/api/v1/owner/enrollments/") && path.ends_with("/grants");
+    let allows_query = req.method() == Method::GET
+        && (path == LIST || route_list || grants_list || path == ACTIVITY);
     if req.uri().query().is_some() && !allows_query {
         return invalid();
     }
+    let include_ended_grants = if grants_list {
+        match req.uri().query() {
+            None | Some("includeEnded=false") => false,
+            Some("includeEnded=true") => true,
+            _ => return invalid(),
+        }
+    } else {
+        false
+    };
     let (query, activity_query) = if path == ACTIVITY {
         let Some(aq) = ActivityQuery::parse(req.uri().query()) else {
             return invalid();
         };
         (None, Some(aq))
-    } else if route_list {
+    } else if route_list || grants_list {
         (None, None)
     } else {
         let Some(query) = Query::parse(req.uri().query()) else {
@@ -456,6 +466,10 @@ pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Ou
             serde_json::from_slice::<CreateGrantInput>(&body)
                 .ok()
                 .map(WriteInput::CreateGrant)
+        } else if path.ends_with("/archive") {
+            serde_json::from_slice::<ArchiveInput>(&body)
+                .ok()
+                .map(WriteInput::Archive)
         } else {
             serde_json::from_slice::<Command>(&body)
                 .ok()
@@ -478,6 +492,7 @@ pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Ou
     };
     let is_mutation = write.is_some() && path != START;
     let authority = site.owner.clone();
+    let archive_retention_days = site.archive_retention_days;
     let activity = site.activity.clone();
     let registry = site.application.clone();
     let reserved = site.reserved.clone();
@@ -551,6 +566,53 @@ pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Ou
                             now,
                         )
                     }
+                    WriteInput::Archive(input) => {
+                        if let Some(id) = path
+                            .strip_prefix("/api/v1/owner/enrollments/")
+                            .and_then(|s| s.strip_suffix("/archive"))
+                            .and_then(EnrollmentId::parse)
+                        {
+                            match store.set_enrollment_archived(
+                                &checked.session,
+                                &id,
+                                input.archived,
+                                now,
+                            ) {
+                                Ok(view) => reply(200, render(&view)),
+                                Err(err) => policy_error(err),
+                            }
+                        } else if let Some(id) = path
+                            .strip_prefix("/api/v1/owner/grants/")
+                            .and_then(|s| s.strip_suffix("/archive"))
+                            .and_then(crate::policy::GrantId::parse)
+                        {
+                            match store.set_grant_archived(
+                                &checked.session,
+                                &id,
+                                input.archived,
+                                now,
+                            ) {
+                                Ok(view) => reply(200, render_grant(&view)),
+                                Err(err) => policy_error(err),
+                            }
+                        } else if let Some(id) = path
+                            .strip_prefix("/api/v1/owner/route-requests/")
+                            .and_then(|s| s.strip_suffix("/archive"))
+                            .and_then(crate::policy::RequestId::parse)
+                        {
+                            match store.set_route_request_archived(
+                                &checked.session,
+                                &id,
+                                input.archived,
+                                now,
+                            ) {
+                                Ok(view) => reply(200, render_route_request(&view)),
+                                Err(err) => policy_error(err),
+                            }
+                        } else {
+                            invalid()
+                        }
+                    }
                 };
                 return rotated(
                     output,
@@ -569,6 +631,7 @@ pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Ou
                     &checked.session,
                     &activity,
                     &registry,
+                    archive_retention_days,
                     now,
                 )
             } else if path == METRICS {
@@ -636,7 +699,12 @@ pub(super) async fn handle(site: &Arc<Management>, req: Request<Incoming>) -> Ou
                 .and_then(|s| s.strip_suffix("/grants"))
                 .and_then(EnrollmentId::parse)
             {
-                match store.dashboard_grants(&checked.session, &id, now) {
+                match store.dashboard_grants_with_ended(
+                    &checked.session,
+                    &id,
+                    include_ended_grants,
+                    now,
+                ) {
                     Ok(grants) => {
                         reply(200, Value::Array(grants.iter().map(render_grant).collect()))
                     }
@@ -1082,6 +1150,7 @@ mod tests {
                 status: crate::store::EnrollmentStatus::Active,
                 created_at: 1,
                 revision: 2,
+                archived_at: None,
             },
             crate::store::EnrollmentView {
                 id: enr2,
@@ -1091,6 +1160,7 @@ mod tests {
                 status: crate::store::EnrollmentStatus::Active,
                 created_at: 1,
                 revision: 0,
+                archived_at: None,
             },
         ];
         let summaries = device_summaries(&store_guard, &views, &presence, now).unwrap();

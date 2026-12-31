@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createGrant, createGrantListLoader, decideRoute, revokeGrant } from '../../dashboard/grants.js';
+import {
+  archiveEnrollment,
+  archiveGrant,
+  archivePasskey,
+  archiveRoute,
+  createGrant,
+  createGrantListLoader,
+  decideRoute,
+  deleteEnrollment,
+  deleteGrant,
+  deletePasskey,
+  deleteRoute,
+  revokeGrant,
+} from '../../dashboard/grants.js';
 import { grantCreationDigest, grantDigest, routeDigest } from '../../dashboard/digest.js';
 
 const device = { id: 'enr_00112233445566778899aabbccddeeff', status: 'active', revision: 7 };
@@ -115,15 +128,51 @@ test('active grant loader discards stale selections and clears pending data', as
   const loader = createGrantListLoader((path) => new Promise((resolve) => pending.set(path, resolve)), (state) => states.push(state));
   const a = loader.load('enr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
   const b = loader.load('enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-  pending.get('/owner/enrollments/enr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/grants')([]);
+  pending.get('/owner/enrollments/enr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/grants?includeEnded=true')([]);
   await a;
-  pending.get('/owner/enrollments/enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/grants')([{ enrollmentId: 'enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'active', id: 'grt_1' }]);
+  pending.get('/owner/enrollments/enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/grants?includeEnded=true')([{ enrollmentId: 'enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'active', id: 'grt_1' }]);
   await b;
   assert.equal(states.at(-1).enrollmentId, 'enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
   assert.equal(states.at(-1).grants.length, 1);
   const stale = loader.load('enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
   loader.clear();
-  pending.get('/owner/enrollments/enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/grants')([{ enrollmentId: 'enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'active', id: 'grt_2' }]);
+  pending.get('/owner/enrollments/enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/grants?includeEnded=true')([{ enrollmentId: 'enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', status: 'active', id: 'grt_2' }]);
   await stale;
   assert.deepEqual(states.at(-1), { enrollmentId: '', grants: [], loading: false, error: '' });
+});
+
+test('archive helpers use session POST and delete helpers require passkey proofs', async () => {
+  const calls = [];
+  const request = async (path, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ path, method: init.method, body });
+    return path === '/owner/commands/challenges'
+      ? { scope: { purpose: 'command', action: body.action, subject: body.subject, expectedRevision: body.expectedRevision }, options: { ceremony: 'cer-1', verifier: 'passkey' } }
+      : { ok: true };
+  };
+  await archiveEnrollment(device.id, true, { request });
+  await archiveGrant('grt_1', false, { request });
+  await archiveRoute('req_1', true, { request });
+  await archivePasskey('pk_1', true, { request });
+  assert.deepEqual(calls.slice(0, 4).map((c) => [c.path, c.body]), [
+    [`/owner/enrollments/${device.id}/archive`, { archived: true }],
+    ['/owner/grants/grt_1/archive', { archived: false }],
+    ['/owner/route-requests/req_1/archive', { archived: true }],
+    ['/owner/passkeys/pk_1/archive', { archived: true }],
+  ]);
+
+  calls.length = 0;
+  const grant = { id: 'grt_00112233445566778899aabbccddeeff', enrollmentId: device.id, status: 'revoked', archivedAt: 100, ...spec };
+  grant.digest = await grantDigest(device.id, grant);
+  await deleteGrant(device, grant, { request, getAssertion: () => ({ credentialId: 'synthetic' }) });
+  assert.equal(calls[0].body.action, 'grant.delete');
+  assert.equal(calls[1].path, `/owner/grants/${grant.id}/delete`);
+
+  calls.length = 0;
+  await deletePasskey('pk_1', grant.digest, 3, { request, getAssertion: () => ({ credentialId: 'synthetic' }) });
+  assert.equal(calls[0].body.action, 'passkey.delete');
+  assert.equal(calls[1].path, '/owner/passkeys/pk_1/delete');
+
+  assert.equal(typeof deleteEnrollment, 'function');
+  assert.equal(typeof deleteRoute, 'function');
 });
